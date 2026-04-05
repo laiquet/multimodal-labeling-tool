@@ -1,0 +1,323 @@
+"""
+QGraphicsScene for the annotation canvas.
+"""
+from PySide6.QtWidgets import QGraphicsScene
+from PySide6.QtCore import Qt, Signal, QPointF
+from PySide6.QtGui import QPixmap, QImage, QColor
+
+from typing import Dict, Optional, List, Tuple
+
+from .items import PolygonItem, VertexHandle, BBoxItem, OBBItem
+from ..models import PolygonAnnotation, BBoxAnnotation, OBBAnnotation
+
+
+class CanvasScene(QGraphicsScene):
+    """
+    Scene for displaying image and annotation overlays.
+    Coordinates: scene coords == image pixel coords.
+    """
+    
+    # Signals
+    annotation_selected = Signal(str)  # annotation_id
+    annotation_deselected = Signal()
+    vertex_moved = Signal(str, int, float, float)  # ann_id, vertex_idx, x, y
+    annotation_hovered = Signal(str)  # annotation_id
+    
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        
+        self._image_item = None
+        self._image_width = 0
+        self._image_height = 0
+        
+        # Maps annotation_id -> graphics item
+        self._polygon_items: Dict[str, PolygonItem] = {}
+        self._bbox_items: Dict[str, BBoxItem] = {}
+        self._obb_items: Dict[str, OBBItem] = {}
+        self._vertex_handles: Dict[str, List[VertexHandle]] = {}
+        
+        self._selected_annotation_id: Optional[str] = None
+        self._show_vertices = True
+        
+        self.setBackgroundBrush(QColor("#2D2D2D"))
+    
+    def load_image(self, image_path: str) -> bool:
+        """Load and display an image."""
+        pixmap = QPixmap(image_path)
+        if pixmap.isNull():
+            return False
+        
+        self.clear_all()
+        
+        self._image_item = self.addPixmap(pixmap)
+        self._image_item.setZValue(-100)
+        self._image_width = pixmap.width()
+        self._image_height = pixmap.height()
+        
+        self.setSceneRect(0, 0, self._image_width, self._image_height)
+        return True
+    
+    def load_image_from_array(self, image_array, width: int, height: int):
+        """Load image from numpy array (for SAM integration)."""
+        # Assumes RGB format
+        image = QImage(image_array.data, width, height, 
+                       width * 3, QImage.Format_RGB888)
+        pixmap = QPixmap.fromImage(image)
+        
+        self.clear_all()
+        self._image_item = self.addPixmap(pixmap)
+        self._image_item.setZValue(-100)
+        self._image_width = width
+        self._image_height = height
+        self.setSceneRect(0, 0, width, height)
+    
+    def clear_all(self):
+        """Clear all items from scene."""
+        self.clear()
+        self._image_item = None
+        self._polygon_items.clear()
+        self._bbox_items.clear()
+        self._obb_items.clear()
+        self._vertex_handles.clear()
+        self._selected_annotation_id = None
+    
+    def clear_annotations(self):
+        """Clear only annotation items, keep image."""
+        for item in list(self._polygon_items.values()):
+            self.removeItem(item)
+        for item in list(self._bbox_items.values()):
+            self.removeItem(item)
+        for item in list(self._obb_items.values()):
+            self.removeItem(item)
+        for handles in list(self._vertex_handles.values()):
+            for h in handles:
+                self.removeItem(h)
+        
+        self._polygon_items.clear()
+        self._bbox_items.clear()
+        self._obb_items.clear()
+        self._vertex_handles.clear()
+        self._selected_annotation_id = None
+    
+    @property
+    def image_size(self) -> Tuple[int, int]:
+        return (self._image_width, self._image_height)
+    
+    def add_polygon(self, annotation: PolygonAnnotation):
+        """Add a polygon annotation to the scene."""
+        if annotation.id in self._polygon_items:
+            self.remove_polygon(annotation.id)
+        
+        # Check if annotation is proposed (for dashed style)
+        is_proposed = getattr(annotation, 'is_proposed', False)
+        
+        item = PolygonItem(
+            annotation.id,
+            annotation.points,
+            annotation.color,
+            proposed=is_proposed
+        )
+        item.set_locked(annotation.locked)
+        item.set_visible_state(annotation.visible)
+        self.addItem(item)
+        self._polygon_items[annotation.id] = item
+        
+        if annotation.id == self._selected_annotation_id:
+            self._show_vertex_handles(annotation)
+    
+    def remove_polygon(self, annotation_id: str):
+        """Remove a polygon from the scene."""
+        if annotation_id in self._polygon_items:
+            self.removeItem(self._polygon_items[annotation_id])
+            del self._polygon_items[annotation_id]
+        self._hide_vertex_handles(annotation_id)
+    
+    def update_polygon(self, annotation: PolygonAnnotation):
+        """Update an existing polygon."""
+        if annotation.id in self._polygon_items:
+            item = self._polygon_items[annotation.id]
+            item.set_points(annotation.points)
+            item.set_color(annotation.color)
+            item.set_locked(annotation.locked)
+            item.set_visible_state(annotation.visible)
+            
+            if annotation.id == self._selected_annotation_id:
+                self._update_vertex_handles(annotation)
+    
+    def add_bbox(self, annotation: BBoxAnnotation):
+        """Add a bounding box annotation to the scene."""
+        if annotation.id in self._bbox_items:
+            self.remove_bbox(annotation.id)
+        
+        item = BBoxItem(
+            annotation.id,
+            annotation.x, annotation.y,
+            annotation.width, annotation.height,
+            annotation.color
+        )
+        item.set_locked(annotation.locked)
+        item.set_visible_state(annotation.visible)
+        self.addItem(item)
+        self._bbox_items[annotation.id] = item
+        
+        if annotation.id == self._selected_annotation_id:
+            self._show_vertex_handles(annotation)
+    
+    def remove_bbox(self, annotation_id: str):
+        """Remove a bounding box from the scene."""
+        if annotation_id in self._bbox_items:
+            self.removeItem(self._bbox_items[annotation_id])
+            del self._bbox_items[annotation_id]
+        self._hide_vertex_handles(annotation_id)
+    
+    def update_bbox(self, annotation: BBoxAnnotation):
+        """Update an existing bounding box."""
+        if annotation.id in self._bbox_items:
+            item = self._bbox_items[annotation.id]
+            item.set_rect_coords(annotation.x, annotation.y, 
+                                annotation.width, annotation.height)
+            item.set_color(annotation.color)
+            item.set_locked(annotation.locked)
+            item.set_visible_state(annotation.visible)
+            
+            if annotation.id == self._selected_annotation_id:
+                self._update_vertex_handles(annotation)
+    
+    def add_obb(self, annotation: OBBAnnotation):
+        """Add an oriented bounding box annotation to the scene."""
+        if annotation.id in self._obb_items:
+            self.remove_obb(annotation.id)
+        
+        item = OBBItem(
+            annotation.id,
+            annotation.points,
+            annotation.color
+        )
+        item.set_locked(annotation.locked)
+        item.set_visible_state(annotation.visible)
+        self.addItem(item)
+        self._obb_items[annotation.id] = item
+        
+        if annotation.id == self._selected_annotation_id:
+            self._show_vertex_handles(annotation)
+    
+    def remove_obb(self, annotation_id: str):
+        """Remove an oriented bounding box from the scene."""
+        if annotation_id in self._obb_items:
+            self.removeItem(self._obb_items[annotation_id])
+            del self._obb_items[annotation_id]
+        self._hide_vertex_handles(annotation_id)
+    
+    def update_obb(self, annotation: OBBAnnotation):
+        """Update an existing oriented bounding box."""
+        if annotation.id in self._obb_items:
+            item = self._obb_items[annotation.id]
+            item.set_points(annotation.points)
+            item.set_color(annotation.color)
+            item.set_locked(annotation.locked)
+            item.set_visible_state(annotation.visible)
+            
+            if annotation.id == self._selected_annotation_id:
+                self._update_vertex_handles(annotation)
+    
+    def select_annotation(self, annotation_id: Optional[str]):
+        """Select an annotation, showing vertex handles if polygon."""
+        # Deselect previous
+        if self._selected_annotation_id:
+            if self._selected_annotation_id in self._polygon_items:
+                self._polygon_items[self._selected_annotation_id].set_selected(False)
+            if self._selected_annotation_id in self._bbox_items:
+                self._bbox_items[self._selected_annotation_id].set_selected(False)
+            if self._selected_annotation_id in self._obb_items:
+                self._obb_items[self._selected_annotation_id].set_selected(False)
+            self._hide_vertex_handles(self._selected_annotation_id)
+        
+        self._selected_annotation_id = annotation_id
+        
+        # Select new
+        if annotation_id:
+            if annotation_id in self._polygon_items:
+                self._polygon_items[annotation_id].set_selected(True)
+            if annotation_id in self._bbox_items:
+                self._bbox_items[annotation_id].set_selected(True)
+            if annotation_id in self._obb_items:
+                self._obb_items[annotation_id].set_selected(True)
+            self.annotation_selected.emit(annotation_id)
+        else:
+            self.annotation_deselected.emit()
+    
+    def _get_annotation_corner_points(self, annotation):
+        """Get corner points for any annotation type."""
+        if isinstance(annotation, BBoxAnnotation):
+            # 4 corners: TL, TR, BR, BL
+            x, y, w, h = annotation.x, annotation.y, annotation.width, annotation.height
+            return [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
+        elif isinstance(annotation, (OBBAnnotation, PolygonAnnotation)):
+            return annotation.points
+        return []
+    
+    def _show_vertex_handles(self, annotation):
+        """Show vertex handles for an annotation (polygon, bbox, or obb)."""
+        if not self._show_vertices:
+            return
+        
+        points = self._get_annotation_corner_points(annotation)
+        if not points:
+            return
+        
+        self._hide_vertex_handles(annotation.id)
+        handles = []
+        for i, (x, y) in enumerate(points):
+            handle = VertexHandle(annotation.id, i, x, y, annotation.color)
+            self.addItem(handle)
+            handles.append(handle)
+        self._vertex_handles[annotation.id] = handles
+    
+    def _hide_vertex_handles(self, annotation_id: str):
+        """Hide vertex handles for an annotation."""
+        if annotation_id in self._vertex_handles:
+            for handle in self._vertex_handles[annotation_id]:
+                self.removeItem(handle)
+            del self._vertex_handles[annotation_id]
+    
+    def _update_vertex_handles(self, annotation):
+        """Update vertex handle positions."""
+        points = self._get_annotation_corner_points(annotation)
+        if not points:
+            return
+        
+        if annotation.id not in self._vertex_handles:
+            self._show_vertex_handles(annotation)
+            return
+        
+        handles = self._vertex_handles[annotation.id]
+        # Handle count changed - recreate
+        if len(handles) != len(points):
+            self._show_vertex_handles(annotation)
+            return
+        
+        for i, (x, y) in enumerate(points):
+            handles[i].setPos(x, y)
+    
+    def on_vertex_moved(self, annotation_id: str, vertex_index: int, x: float, y: float):
+        """Called when a vertex handle is moved."""
+        self.vertex_moved.emit(annotation_id, vertex_index, x, y)
+    
+    def get_annotation_at(self, scene_pos: QPointF) -> Optional[str]:
+        """Find annotation at scene position."""
+        items = self.items(scene_pos)
+        for item in items:
+            if isinstance(item, PolygonItem):
+                return item.annotation_id
+            if isinstance(item, BBoxItem):
+                return item.annotation_id
+            if isinstance(item, OBBItem):
+                return item.annotation_id
+        return None
+    
+    def set_show_vertices(self, show: bool):
+        """Toggle vertex handle visibility."""
+        self._show_vertices = show
+        if not show:
+            for ann_id in list(self._vertex_handles.keys()):
+                self._hide_vertex_handles(ann_id)

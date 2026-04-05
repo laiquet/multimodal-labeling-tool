@@ -1,0 +1,312 @@
+"""
+YOLO model service for inference.
+"""
+import numpy as np
+from pathlib import Path
+from typing import List, Tuple, Optional, Dict, Any
+from dataclasses import dataclass, field
+import hashlib
+import cv2
+from enum import Enum
+
+try:
+    from ultralytics import YOLO
+    YOLO_AVAILABLE = True
+except ImportError as e:
+    YOLO_AVAILABLE = False
+    YOLO = None
+    print(f"YOLO import failed: {e}")
+
+
+class OutputType(Enum):
+    """Output type for predictions."""
+    BBOX = "bbox"
+    POLYGON = "polygon"
+    BOTH = "both"
+
+
+@dataclass
+class YoloSettings:
+    """YOLO configuration settings."""
+    weights_path: str = ""
+    device: str = "cuda"  # cuda, cpu
+    half_precision: bool = False  # FP16
+    confidence_threshold: float = 0.25
+    iou_threshold: float = 0.45
+    max_detections: int = 300
+    output_type: str = "both"  # bbox, polygon, both
+    
+    # Polygon conversion settings
+    simplification_epsilon: float = 0.2  # Lower = more detail (was 0.5)
+    max_vertices: int = 1000  # Higher = finer polygons (was 500)
+    min_area: int = 100
+
+
+@dataclass
+class YoloPrediction:
+    """Single prediction result."""
+    class_id: int
+    class_name: str
+    confidence: float
+    bbox: Tuple[float, float, float, float]  # x, y, w, h
+    polygon: Optional[List[Tuple[float, float]]] = None
+    mask: Optional[np.ndarray] = None
+
+
+@dataclass
+class YoloResult:
+    """Complete inference result."""
+    predictions: List[YoloPrediction]
+    model_name: str
+    weights_hash: str
+    inference_settings: Dict[str, Any]
+    image_size: Tuple[int, int]  # width, height
+
+
+class YoloService:
+    """
+    Service for YOLO model inference with model caching.
+    Supports both detection and segmentation models.
+    """
+    
+    def __init__(self, settings: Optional[YoloSettings] = None):
+        self.settings = settings or YoloSettings()
+        self._model: Optional[YOLO] = None
+        self._current_weights_path: str = ""
+        self._weights_hash: str = ""
+        self._model_name: str = ""
+        self._is_segmentation: bool = False
+        self._class_names: Dict[int, str] = {}
+    
+    @property
+    def is_available(self) -> bool:
+        return YOLO_AVAILABLE
+    
+    @property
+    def is_loaded(self) -> bool:
+        return self._model is not None
+    
+    @property
+    def class_names(self) -> Dict[int, str]:
+        return self._class_names
+    
+    @property
+    def is_segmentation_model(self) -> bool:
+        return self._is_segmentation
+    
+    def load_model(self) -> bool:
+        """Load YOLO model from weights file."""
+        if not YOLO_AVAILABLE:
+            print("YOLO not available. Install ultralytics: pip install ultralytics")
+            return False
+        
+        if not self.settings.weights_path:
+            print("No YOLO weights path configured.")
+            return False
+        
+        try:
+            weights_path = Path(self.settings.weights_path)
+            if not weights_path.exists():
+                print(f"Weights not found: {weights_path}")
+                return False
+            
+            # Check if we need to reload (different weights)
+            new_hash = self._compute_weights_hash(weights_path)
+            if self._model and new_hash == self._weights_hash:
+                print("Model already loaded with same weights")
+                return True
+            
+            print(f"Loading YOLO model: {weights_path}...")
+            
+            # Load model
+            self._model = YOLO(str(weights_path))
+            self._current_weights_path = str(weights_path)
+            self._weights_hash = new_hash
+            self._model_name = weights_path.stem
+            
+            # Detect model type (segmentation vs detection)
+            task = getattr(self._model, 'task', 'detect')
+            self._is_segmentation = task == 'segment' or 'seg' in weights_path.stem.lower()
+            
+            # Get class names
+            if hasattr(self._model, 'names'):
+                self._class_names = dict(self._model.names)
+            
+            # Move to device
+            device = self.settings.device
+            if device == "cuda":
+                try:
+                    import torch
+                    if not torch.cuda.is_available():
+                        print("CUDA not available, using CPU")
+                        device = "cpu"
+                except ImportError:
+                    device = "cpu"
+            
+            print(f"YOLO model loaded: {self._model_name} ({'segmentation' if self._is_segmentation else 'detection'}) on {device}")
+            return True
+            
+        except Exception as e:
+            import traceback
+            print(f"Failed to load YOLO model: {e}")
+            traceback.print_exc()
+            return False
+    
+    def unload_model(self):
+        """Unload model to free memory."""
+        self._model = None
+        self._current_weights_path = ""
+        self._weights_hash = ""
+    
+    def predict(self, image_path: str) -> Optional[YoloResult]:
+        """
+        Run YOLO prediction on an image.
+        Returns YoloResult with all predictions.
+        """
+        if not self.is_loaded:
+            return None
+        
+        try:
+            # Run inference
+            results = self._model.predict(
+                image_path,
+                conf=self.settings.confidence_threshold,
+                iou=self.settings.iou_threshold,
+                max_det=self.settings.max_detections,
+                device=self.settings.device if self.settings.device != "cuda" else 0,
+                half=self.settings.half_precision,
+                verbose=False,
+            )
+            
+            if not results:
+                return None
+            
+            result = results[0]
+            img_h, img_w = result.orig_shape
+            
+            predictions = []
+            output_type = OutputType(self.settings.output_type)
+            
+            # Process boxes
+            if result.boxes is not None:
+                boxes = result.boxes
+                masks = result.masks if hasattr(result, 'masks') and result.masks is not None else None
+                
+                for i, box in enumerate(boxes):
+                    # Get box coordinates (xyxy -> x, y, w, h)
+                    x1, y1, x2, y2 = box.xyxy[0].cpu().numpy()
+                    bbox = (float(x1), float(y1), float(x2 - x1), float(y2 - y1))
+                    
+                    class_id = int(box.cls[0].cpu().numpy())
+                    confidence = float(box.conf[0].cpu().numpy())
+                    class_name = self._class_names.get(class_id, f"class_{class_id}")
+                    
+                    # Get polygon from mask if available
+                    polygon = None
+                    if masks is not None and output_type in (OutputType.POLYGON, OutputType.BOTH):
+                        mask = masks.data[i].cpu().numpy()
+                        polygon = self._mask_to_polygon(mask, img_w, img_h)
+                    
+                    # Skip if output type doesn't match
+                    if output_type == OutputType.POLYGON and polygon is None and self._is_segmentation:
+                        continue
+                    
+                    pred = YoloPrediction(
+                        class_id=class_id,
+                        class_name=class_name,
+                        confidence=confidence,
+                        bbox=bbox,
+                        polygon=polygon,
+                    )
+                    predictions.append(pred)
+            
+            return YoloResult(
+                predictions=predictions,
+                model_name=self._model_name,
+                weights_hash=self._weights_hash,
+                inference_settings={
+                    "confidence": self.settings.confidence_threshold,
+                    "iou": self.settings.iou_threshold,
+                    "device": self.settings.device,
+                },
+                image_size=(img_w, img_h),
+            )
+            
+        except Exception as e:
+            import traceback
+            print(f"YOLO prediction failed: {e}")
+            traceback.print_exc()
+            return None
+    
+    def _mask_to_polygon(self, mask: np.ndarray, img_w: int, img_h: int) -> Optional[List[Tuple[float, float]]]:
+        """Convert binary mask to polygon."""
+        try:
+            # Resize mask to image size if needed
+            if mask.shape != (img_h, img_w):
+                mask = cv2.resize(mask, (img_w, img_h), interpolation=cv2.INTER_NEAREST)
+            
+            # Threshold
+            binary_mask = (mask > 0.5).astype(np.uint8) * 255
+            
+            # Find contours
+            contours, _ = cv2.findContours(
+                binary_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+            )
+            
+            if not contours:
+                return None
+            
+            # Get largest contour
+            contour = max(contours, key=cv2.contourArea)
+            
+            # Filter small contours
+            if cv2.contourArea(contour) < self.settings.min_area:
+                return None
+            
+            # Simplify
+            epsilon = self.settings.simplification_epsilon
+            simplified = cv2.approxPolyDP(contour, epsilon, True)
+            
+            # Limit max vertices
+            while len(simplified) > self.settings.max_vertices and epsilon < 20:
+                epsilon *= 1.5
+                simplified = cv2.approxPolyDP(contour, epsilon, True)
+            
+            if len(simplified) < 3:
+                return None
+            
+            # Convert to point list
+            points = [(float(p[0][0]), float(p[0][1])) for p in simplified]
+            return points
+            
+        except Exception as e:
+            print(f"Mask to polygon failed: {e}")
+            return None
+    
+    def _compute_weights_hash(self, path: Path) -> str:
+        """Compute hash of weights file for cache invalidation."""
+        try:
+            # Use file size and mtime for faster hashing
+            stat = path.stat()
+            key_str = f"{path}:{stat.st_size}:{stat.st_mtime}"
+            return hashlib.md5(key_str.encode()).hexdigest()[:16]
+        except:
+            return ""
+    
+    def get_device_info(self) -> str:
+        """Get current device info string."""
+        if not YOLO_AVAILABLE:
+            return "YOLO not installed"
+        if not self.is_loaded:
+            return "Model not loaded"
+        
+        device = self.settings.device
+        if device == "cuda":
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    name = torch.cuda.get_device_name(0)
+                    return f"GPU: {name}"
+            except:
+                pass
+        return "CPU"

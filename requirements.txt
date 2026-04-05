@@ -1,0 +1,18 @@
+# Core dependencies
+PySide6>=6.6.0
+numpy>=1.24.0
+opencv-python>=4.8.0
+Pillow>=10.0.0
+
+# PyTorch (required for SAM2/SAM3)
+torch>=2.0.0
+
+# SAM2 (for Smart Polygon Tool - point/box prompts)
+segment-anything @ git+https://github.com/facebookresearch/segment-anything.git
+
+# Ultralytics (for YOLO and SAM3 text prompts)
+# Note: SAM3 requires ultralytics 8.3.237+
+ultralytics>=8.3.237
+
+# CLIP for SAM3 text prompts (Ultralytics fork required)
+# Install with: pip install git+https://github.com/ultralytics/CLIP.git

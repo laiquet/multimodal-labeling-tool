@@ -1,0 +1,1890 @@
+"""
+Main window for the Image Annotator application.
+"""
+from PySide6.QtWidgets import (
+    QMainWindow, QToolBar, QDockWidget, QStatusBar, QFileDialog,
+    QMessageBox, QApplication, QLabel, QWidget, QVBoxLayout, QMenu, QMenuBar,
+    QInputDialog
+)
+from PySide6.QtCore import Qt, Signal, Slot, QTimer, QSettings
+from PySide6.QtGui import QAction, QKeySequence, QIcon, QUndoStack, QCloseEvent
+
+from pathlib import Path
+from typing import Optional
+
+from .canvas import CanvasView, CanvasScene
+from .tools import (
+    BaseTool, ToolType, SelectTool, PanTool, 
+    PolygonTool, SmartPolygonTool, BBoxTool, OBBTool
+)
+from .widgets import ClassPanel, AnnotationPanel, PropertiesPanel
+from .widgets.sam_settings_dialog import SamSettingsDialog
+from .widgets.yolo_panel import YoloPanel
+from .widgets.data_generator_dialog import DataGeneratorDialog
+from .models import Project, ImageEntry, PolygonAnnotation, BBoxAnnotation, OBBAnnotation, LabelStatus, AnnotationSource, ClassDefinition
+from .io import ProjectIO, YOLOExporter, COCOExporter, SAM2Exporter
+from .sam import SamService, SamInferenceManager, SamSettings
+from .sam import Sam3TextService, Sam3TextSettings, Sam3TextInferenceManager
+from .yolo import YoloService, YoloSettings, YoloInferenceManager
+from .commands import (
+    CreatePolygonCommand, DeletePolygonCommand, CreateBBoxCommand,
+    CreateOBBCommand, DeleteOBBCommand,
+    AcceptProposalCommand, RejectProposalCommand,
+    AcceptAllProposalsCommand, RejectAllProposalsCommand,
+)
+
+
+class MainWindow(QMainWindow):
+    """
+    Main application window.
+    """
+    
+    def __init__(self):
+        super().__init__()
+        
+        self.setWindowTitle("Image Annotator")
+        self.setMinimumSize(1200, 800)
+        
+        # Core state
+        self._project: Optional[Project] = None
+        self._selected_annotation_id: Optional[str] = None
+        self._project_file_path: str = ""
+        self._current_tool: Optional[BaseTool] = None
+        self._undo_stack = QUndoStack(self)
+        self._settings = QSettings("ImageAnnotator", "ImageAnnotator")
+        
+        # SAM service
+        self._sam_settings = SamSettings()
+        self._sam_service = SamService(self._sam_settings)
+        self._sam_manager: Optional[SamInferenceManager] = None
+        
+        # YOLO service
+        self._yolo_settings = YoloSettings()
+        self._yolo_service = YoloService(self._yolo_settings)
+        self._yolo_manager: Optional[YoloInferenceManager] = None
+        
+        # SAM3 text service
+        self._sam3_text_settings = Sam3TextSettings()
+        self._sam3_text_service = Sam3TextService(self._sam3_text_settings)
+        self._sam3_text_manager: Optional[Sam3TextInferenceManager] = None
+        self._sam3_text_dialog = None  # Keep dialog reference for result handling
+        
+        # Autosave timer
+        self._autosave_timer = QTimer(self)
+        self._autosave_timer.timeout.connect(self._autosave)
+        
+        # Setup UI
+        self._setup_canvas()
+        self._setup_tools()
+        self._setup_menus()
+        self._setup_toolbar()
+        self._setup_dock_widgets()
+        self._setup_status_bar()
+        self._setup_shortcuts()
+        
+        # Connect signals
+        self._connect_signals()
+        
+        # Restore state
+        self._restore_state()
+        
+        # Set default tool
+        self._set_tool(ToolType.SELECT)
+    
+    def _setup_canvas(self):
+        """Setup the central canvas."""
+        self._scene = CanvasScene(self)
+        self._canvas = CanvasView(self._scene, self)
+        self.setCentralWidget(self._canvas)
+    
+    def _setup_tools(self):
+        """Initialize tools."""
+        self._tools = {
+            ToolType.SELECT: SelectTool(self),
+            ToolType.PAN: PanTool(self),
+            ToolType.POLYGON: PolygonTool(self),
+            ToolType.SMART_POLYGON: SmartPolygonTool(self),
+            ToolType.BBOX: BBoxTool(self),
+            ToolType.OBB: OBBTool(self),
+        }
+        
+        for tool in self._tools.values():
+            tool.set_view(self._canvas)
+            tool.status_message.connect(self._update_status)
+            tool.cursor_changed.connect(self._canvas.setCursor)
+        
+        # Connect polygon tools
+        self._tools[ToolType.POLYGON].polygon_created.connect(self._on_polygon_created)
+        self._tools[ToolType.SMART_POLYGON].polygon_created.connect(self._on_polygon_created)
+        self._tools[ToolType.SMART_POLYGON].inference_requested.connect(self._on_sam_requested)
+        self._tools[ToolType.BBOX].bbox_created.connect(self._on_bbox_created)
+        self._tools[ToolType.OBB].obb_created.connect(self._on_obb_created)
+    
+    def _setup_menus(self):
+        """Setup menu bar."""
+        menubar = self.menuBar()
+        
+        # File menu
+        file_menu = menubar.addMenu("&File")
+        
+        load_work_action = file_menu.addAction("Load Work...")
+        load_work_action.setShortcut(QKeySequence.Open)
+        load_work_action.triggered.connect(self._open_project)
+        
+        open_folder_action = file_menu.addAction("Open Image Folder...")
+        open_folder_action.triggered.connect(self._open_folder)
+        
+        file_menu.addSeparator()
+        
+        save_action = file_menu.addAction("Save Work")
+        save_action.setShortcut(QKeySequence.Save)
+        save_action.triggered.connect(self._save_project)
+        
+        save_as_action = file_menu.addAction("Save Work As...")
+        save_as_action.setShortcut(QKeySequence("Ctrl+Shift+S"))
+        save_as_action.triggered.connect(self._save_project_as)
+        
+        file_menu.addSeparator()
+        
+        # Export submenu
+        export_menu = file_menu.addMenu("Export")
+        
+        export_yolo_det = export_menu.addAction("YOLO Detection...")
+        export_yolo_det.triggered.connect(self._export_yolo_detection)
+        
+        export_yolo_seg = export_menu.addAction("YOLO Segmentation...")
+        export_yolo_seg.triggered.connect(self._export_yolo_segmentation)
+        
+        export_sam2 = export_menu.addAction("SAM 2...")
+        export_sam2.triggered.connect(self._export_sam2)
+        
+        export_yolo_obb = export_menu.addAction("YOLO OBB...")
+        export_yolo_obb.triggered.connect(self._export_yolo_obb)
+        
+        # Import submenu
+        import_menu = file_menu.addMenu("Import")
+        
+        import_yolo = import_menu.addAction("YOLO Labels...")
+        import_yolo.triggered.connect(self._import_yolo_labels)
+        
+        import_yolo_obb = import_menu.addAction("YOLO OBB Labels...")
+        import_yolo_obb.triggered.connect(self._import_yolo_obb_labels)
+        
+        import_sam2 = import_menu.addAction("SAM 2 Labels...")
+        import_sam2.triggered.connect(self._import_sam2_labels)
+        
+        file_menu.addSeparator()
+        
+        exit_action = file_menu.addAction("Exit")
+        exit_action.setShortcut(QKeySequence.Quit)
+        exit_action.triggered.connect(self.close)
+        
+        # Edit menu
+        edit_menu = menubar.addMenu("&Edit")
+        
+        undo_action = self._undo_stack.createUndoAction(self, "Undo")
+        undo_action.setShortcut(QKeySequence.Undo)
+        edit_menu.addAction(undo_action)
+        
+        redo_action = self._undo_stack.createRedoAction(self, "Redo")
+        redo_action.setShortcuts([QKeySequence.Redo, QKeySequence("Ctrl+Y")])
+        edit_menu.addAction(redo_action)
+        
+        edit_menu.addSeparator()
+        
+        delete_action = edit_menu.addAction("Delete Selected")
+        delete_action.setShortcut(QKeySequence.Delete)
+        delete_action.triggered.connect(self._delete_selected)
+        
+        delete_all_action = edit_menu.addAction("Delete All Annotations")
+        delete_all_action.setShortcut("Ctrl+Shift+Delete")
+        delete_all_action.triggered.connect(self._delete_all_annotations)
+        
+        # View menu
+        view_menu = menubar.addMenu("&View")
+        
+        fit_action = view_menu.addAction("Fit in View")
+        fit_action.setShortcut("F")
+        fit_action.triggered.connect(self._canvas.fit_in_view)
+        
+        reset_zoom_action = view_menu.addAction("Reset Zoom")
+        reset_zoom_action.setShortcut("0")
+        reset_zoom_action.triggered.connect(self._canvas.reset_zoom)
+        
+        zoom_in_action = view_menu.addAction("Zoom In")
+        zoom_in_action.setShortcut("+")
+        zoom_in_action.triggered.connect(self._canvas.zoom_in)
+        
+        zoom_out_action = view_menu.addAction("Zoom Out")
+        zoom_out_action.setShortcut("-")
+        zoom_out_action.triggered.connect(self._canvas.zoom_out)
+        
+        # Data menu
+        data_menu = menubar.addMenu("&Data")
+        
+        data_gen_action = data_menu.addAction("Data Generation...")
+        data_gen_action.triggered.connect(self._show_data_generator)
+        
+        # SAM menu
+        sam_menu = menubar.addMenu("&SAM")
+        
+        sam_settings_action = sam_menu.addAction("SAM2 Settings...")
+        sam_settings_action.triggered.connect(self._show_sam_settings)
+    
+    def _setup_toolbar(self):
+        """Setup the left toolbar."""
+        toolbar = QToolBar("Tools")
+        toolbar.setMovable(False)
+        toolbar.setOrientation(Qt.Vertical)
+        self.addToolBar(Qt.LeftToolBarArea, toolbar)
+        
+        # Tool buttons
+        tools_info = [
+            (ToolType.SELECT, "Select", "V"),
+            (ToolType.PAN, "Pan", "H"),
+            (ToolType.POLYGON, "Polygon", "P"),
+            (ToolType.SMART_POLYGON, "Smart", "S"),
+            (ToolType.BBOX, "BBox", "B"),
+            (ToolType.OBB, "OBB", "O"),
+        ]
+        
+        self._tool_actions = {}
+        for tool_type, name, shortcut in tools_info:
+            action = QAction(name, self)
+            action.setCheckable(True)
+            action.setShortcut(shortcut)
+            action.triggered.connect(lambda checked, t=tool_type: self._set_tool(t))
+            toolbar.addAction(action)
+            self._tool_actions[tool_type] = action
+    
+    def _setup_dock_widgets(self):
+        """Setup right dock widgets."""
+        # Enable dock nesting so panels can be rearranged freely
+        self.setDockNestingEnabled(True)
+        
+        dock_features = (
+            QDockWidget.DockWidgetMovable |
+            QDockWidget.DockWidgetFloatable |
+            QDockWidget.DockWidgetClosable
+        )
+        
+        # Class panel
+        self._class_dock = QDockWidget("Classes", self)
+        self._class_dock.setFeatures(dock_features)
+        self._class_dock.setAllowedAreas(Qt.AllDockWidgetAreas)
+        self._class_panel = ClassPanel()
+        self._class_dock.setWidget(self._class_panel)
+        self.addDockWidget(Qt.RightDockWidgetArea, self._class_dock)
+        
+        # Annotation panel
+        self._annotation_dock = QDockWidget("Annotations", self)
+        self._annotation_dock.setFeatures(dock_features)
+        self._annotation_dock.setAllowedAreas(Qt.AllDockWidgetAreas)
+        self._annotation_panel = AnnotationPanel()
+        self._annotation_dock.setWidget(self._annotation_panel)
+        self.addDockWidget(Qt.RightDockWidgetArea, self._annotation_dock)
+        
+        # Properties panel
+        self._properties_dock = QDockWidget("Properties", self)
+        self._properties_dock.setFeatures(dock_features)
+        self._properties_dock.setAllowedAreas(Qt.AllDockWidgetAreas)
+        self._properties_panel = PropertiesPanel()
+        self._properties_dock.setWidget(self._properties_panel)
+        self.addDockWidget(Qt.RightDockWidgetArea, self._properties_dock)
+        
+        # YOLO panel
+        self._yolo_dock = QDockWidget("YOLO", self)
+        self._yolo_dock.setFeatures(dock_features)
+        self._yolo_dock.setAllowedAreas(Qt.AllDockWidgetAreas)
+        self._yolo_panel = YoloPanel()
+        self._yolo_dock.setWidget(self._yolo_panel)
+        self.addDockWidget(Qt.RightDockWidgetArea, self._yolo_dock)
+        
+        # Connect YOLO panel signals
+        self._yolo_panel.predict_requested.connect(self._predict_with_yolo)
+        self._yolo_panel.accept_all_requested.connect(self._accept_all_proposals)
+        self._yolo_panel.reject_all_requested.connect(self._reject_all_proposals)
+        self._yolo_panel.settings_changed.connect(self._on_yolo_settings_changed)
+        
+        # SAM3 panel
+        from .widgets.sam3_panel import Sam3Panel
+        self._sam3_dock = QDockWidget("SAM3", self)
+        self._sam3_dock.setFeatures(dock_features)
+        self._sam3_dock.setAllowedAreas(Qt.AllDockWidgetAreas)
+        self._sam3_panel = Sam3Panel()
+        self._sam3_dock.setWidget(self._sam3_panel)
+        self.addDockWidget(Qt.RightDockWidgetArea, self._sam3_dock)
+        
+        # Connect SAM3 panel signals
+        self._sam3_panel.predict_requested.connect(self._on_sam3_panel_predict)
+        self._sam3_panel.accept_all_requested.connect(self._accept_all_proposals)
+        self._sam3_panel.reject_all_requested.connect(self._reject_all_proposals)
+        
+        # Stack docks as tabs (Annotations, Properties, YOLO, SAM3)
+        self.tabifyDockWidget(self._annotation_dock, self._properties_dock)
+        self.tabifyDockWidget(self._properties_dock, self._yolo_dock)
+        self.tabifyDockWidget(self._yolo_dock, self._sam3_dock)
+        self._annotation_dock.raise_()
+        
+        # Add View menu to toggle dock visibility
+        view_menu = self.menuBar().addMenu("&View")
+        view_menu.addAction(self._class_dock.toggleViewAction())
+        view_menu.addAction(self._annotation_dock.toggleViewAction())
+        view_menu.addAction(self._properties_dock.toggleViewAction())
+        view_menu.addAction(self._yolo_dock.toggleViewAction())
+        view_menu.addAction(self._sam3_dock.toggleViewAction())
+    
+    def _setup_status_bar(self):
+        """Setup status bar."""
+        self._status_bar = QStatusBar()
+        self.setStatusBar(self._status_bar)
+        
+        # Image info
+        self._image_label = QLabel("No image")
+        self._status_bar.addWidget(self._image_label)
+        
+        # Spacer
+        self._status_bar.addWidget(QLabel(""), 1)
+        
+        # Zoom
+        self._zoom_label = QLabel("100%")
+        self._status_bar.addPermanentWidget(self._zoom_label)
+        
+        # Save state
+        self._save_label = QLabel("●")
+        self._save_label.setStyleSheet("color: green;")
+        self._status_bar.addPermanentWidget(self._save_label)
+        
+        # SAM device
+        self._sam_label = QLabel("SAM: Not loaded")
+        self._status_bar.addPermanentWidget(self._sam_label)
+    
+    def _setup_shortcuts(self):
+        """Setup keyboard shortcuts."""
+        # Navigation
+        from PySide6.QtGui import QShortcut
+        
+        QShortcut("Right", self, self._next_image)
+        QShortcut("Left", self, self._prev_image)
+        QShortcut("D", self, self._next_image)
+        QShortcut("A", self, self._prev_image)
+    
+    def _connect_signals(self):
+        """Connect internal signals."""
+        # Canvas signals
+        self._canvas.zoom_changed.connect(self._on_zoom_changed)
+        self._scene.annotation_selected.connect(self._on_annotation_selected)
+        self._scene.vertex_moved.connect(self._on_vertex_moved)
+        
+        # Tool mouse event signals from canvas
+        self._canvas.tool_mouse_press.connect(self._on_tool_mouse_press)
+        self._canvas.tool_mouse_move.connect(self._on_tool_mouse_move)
+        self._canvas.tool_mouse_release.connect(self._on_tool_mouse_release)
+        
+        # Select tool vertex editing signals
+        select_tool = self._tools[ToolType.SELECT]
+        select_tool.vertex_added.connect(self._on_vertex_added)
+        select_tool.vertex_removed.connect(self._on_vertex_removed)
+        
+        # Double-click for vertex add
+        self._canvas.tool_mouse_double_click.connect(self._on_tool_mouse_double_click)
+        
+        # Key events for tools
+        self._canvas.tool_key_press.connect(self._on_tool_key_press)
+        
+        # Panel signals
+        self._class_panel.class_selected.connect(self._on_class_selected)
+        self._class_panel.class_added.connect(self._on_class_added)
+        self._class_panel.class_removed.connect(self._on_class_removed)
+        self._class_panel.class_modified.connect(self._on_class_modified)
+        self._annotation_panel.annotation_selected.connect(self._on_annotation_panel_selected)
+        self._annotation_panel.annotation_visibility_changed.connect(self._on_visibility_changed)
+        self._annotation_panel.delete_requested.connect(self._delete_annotation)
+    
+    def _on_tool_mouse_press(self, event, scene_pos):
+        """Forward mouse press to active tool."""
+        if self._current_tool:
+            self._current_tool.mouse_press(event, scene_pos)
+    
+    def _on_tool_mouse_move(self, event, scene_pos):
+        """Forward mouse move to active tool."""
+        if self._current_tool:
+            self._current_tool.mouse_move(event, scene_pos)
+    
+    def _on_tool_mouse_release(self, event, scene_pos):
+        """Forward mouse release to active tool."""
+        if self._current_tool:
+            self._current_tool.mouse_release(event, scene_pos)
+    
+    def _on_tool_mouse_double_click(self, event, scene_pos):
+        """Forward mouse double-click to active tool."""
+        if self._current_tool and hasattr(self._current_tool, 'mouse_double_click'):
+            self._current_tool.mouse_double_click(event, scene_pos)
+    
+    def _on_tool_key_press(self, event):
+        """Forward key press to active tool."""
+        if self._current_tool:
+            self._current_tool.key_press(event)
+    
+    def _restore_state(self):
+        """Restore application state from settings."""
+        # Restore window geometry
+        try:
+            geometry = self._settings.value("geometry")
+            if geometry:
+                self.restoreGeometry(geometry)
+            
+            state = self._settings.value("windowState")
+            if state:
+                self.restoreState(state)
+        except Exception as e:
+            print(f"[Warning] Failed to restore window state: {e}")
+        
+        # Restore last project - wrap in try/except to prevent crash on corrupted data
+        try:
+            last_project = self._settings.value("lastProject")
+            if last_project and Path(last_project).exists():
+                self._load_project_from_path(last_project)
+        except Exception as e:
+            print(f"[Warning] Failed to restore last project: {e}")
+            # Clear the corrupted setting
+            self._settings.remove("lastProject")
+    
+    def _save_state(self):
+        """Save application state."""
+        self._settings.setValue("geometry", self.saveGeometry())
+        self._settings.setValue("windowState", self.saveState())
+        
+        if self._project and self._project.root_path:
+            self._settings.setValue("lastProject", self._project.root_path)
+    
+    # Tool handling
+    def _set_tool(self, tool_type: ToolType):
+        """Switch to a different tool."""
+        if self._current_tool:
+            self._current_tool.deactivate()
+        
+        self._current_tool = self._tools[tool_type]
+        self._current_tool.activate()
+        
+        # Update toolbar
+        for tt, action in self._tool_actions.items():
+            action.setChecked(tt == tool_type)
+    
+    # Project handling
+    def _new_project(self):
+        """Create a new project."""
+        if self._project and not self._confirm_discard():
+            return
+        
+        from PySide6.QtWidgets import QInputDialog
+        name, ok = QInputDialog.getText(
+            self, "New Project", "Project name:", text="Untitled Project"
+        )
+        if not ok:
+            return
+        
+        self._project = Project(name=name.strip() or "Untitled Project")
+        self._update_ui()
+    
+    def _open_project(self):
+        """Open an existing project."""
+        if self._project and not self._confirm_discard():
+            return
+        
+        file_path, _ = QFileDialog.getOpenFileName(
+            self, "Open Project",
+            "",
+            "Project Files (*.json)"
+        )
+        if file_path:
+            self._load_project_from_file(file_path)
+    
+    def _open_folder(self):
+        """Open a folder of images as a new project."""
+        if self._project and not self._confirm_discard():
+            return
+        
+        path = QFileDialog.getExistingDirectory(
+            self, "Open Image Folder"
+        )
+        if path:
+            self._project = Project(name=Path(path).name, root_path=path)
+            self._project_file_path = ""
+            image_paths = ProjectIO.scan_images(path)
+            
+            for img_path in image_paths:
+                self._project.images.append(ImageEntry(path=img_path))
+            
+            if self._project.images:
+                self._load_current_image()
+            
+            self._update_ui()
+    
+    def _load_project_from_file(self, file_path: str):
+        """Load project from a .json file path."""
+        project = ProjectIO.load_from_file(file_path)
+        
+        if project:
+            self._project = project
+            self._project_file_path = file_path
+            if self._project.images:
+                self._load_current_image()
+            self._update_ui()
+            self._start_autosave()
+        else:
+            QMessageBox.warning(
+                self, "Error",
+                f"Could not load project from:\n{file_path}"
+            )
+    
+    def _load_project_from_path(self, path: str):
+        """Load project from path (directory-based, for backwards compatibility)."""
+        # Check for crash recovery
+        if ProjectIO.has_autosave(path):
+            reply = QMessageBox.question(
+                self, "Recovery",
+                "An autosave was found. Recover unsaved changes?",
+                QMessageBox.Yes | QMessageBox.No
+            )
+            if reply == QMessageBox.Yes:
+                self._project = ProjectIO.recover_autosave(path)
+            else:
+                self._project = ProjectIO.load_project(path)
+                ProjectIO.clear_autosave(path)
+        else:
+            self._project = ProjectIO.load_project(path)
+        
+        if self._project:
+            self._project_file_path = str(Path(path) / "project.json")
+            if self._project.images:
+                self._load_current_image()
+            self._update_ui()
+            self._start_autosave()
+    
+    def _save_project(self):
+        """Save the current project."""
+        if not self._project:
+            return
+        
+        # If we already have a file path, save directly
+        if hasattr(self, '_project_file_path') and self._project_file_path:
+            if ProjectIO.save_to_file(self._project, self._project_file_path):
+                self._update_save_state(clean=True)
+                self._update_status("Project saved")
+                self._update_title()
+            return
+        
+        # Otherwise prompt for location
+        self._save_project_as()
+    
+    def _save_project_as(self):
+        """Save the project to a new location."""
+        if not self._project:
+            return
+        
+        default_name = f"{self._project.name}.json"
+        file_path, _ = QFileDialog.getSaveFileName(
+            self, "Save Project",
+            default_name,
+            "Project Files (*.json)"
+        )
+        if not file_path:
+            return
+        
+        # Update project name from chosen filename
+        self._project.name = Path(file_path).stem
+        self._project.root_path = str(Path(file_path).parent)
+        self._project_file_path = file_path
+        
+        if ProjectIO.save_to_file(self._project, file_path):
+            self._update_save_state(clean=True)
+            self._update_status("Project saved")
+            self._update_title()
+    
+    def _autosave(self):
+        """Autosave project."""
+        if self._project and self._project.root_path:
+            ProjectIO.autosave_project(self._project)
+    
+    def _start_autosave(self):
+        """Start autosave timer."""
+        if self._project and self._project.autosave_enabled:
+            self._autosave_timer.start(self._project.autosave_interval * 1000)
+    
+    def _confirm_discard(self) -> bool:
+        """Confirm discarding unsaved changes."""
+        if not self._project:
+            return True
+        
+        has_changes = any(img.dirty for img in self._project.images)
+        if not has_changes:
+            return True
+        
+        reply = QMessageBox.question(
+            self, "Unsaved Changes",
+            "You have unsaved changes. Discard them?",
+            QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel
+        )
+        
+        if reply == QMessageBox.Save:
+            self._save_project()
+            return True
+        elif reply == QMessageBox.Discard:
+            return True
+        return False
+    
+    # Image navigation
+    def _load_current_image(self):
+        """Load the current image into the canvas."""
+        if not self._project or not self._project.current_image:
+            return
+        
+        # Reset active tool state before switching images
+        # This ensures tools like SmartPolygonTool clean up their
+        # visual items before the scene is cleared
+        if self._current_tool:
+            self._current_tool.cancel()
+        
+        # Clear selection state when switching images
+        self._selected_annotation_id = None
+        
+        image = self._project.current_image
+        if self._scene.load_image(image.path):
+            # Get image dimensions
+            w, h = self._scene.image_size
+            image.width = w
+            image.height = h
+            
+            # Load annotations
+            self._scene.clear_annotations()
+            for ann in image.annotations:
+                if isinstance(ann, PolygonAnnotation):
+                    self._scene.add_polygon(ann)
+                elif isinstance(ann, OBBAnnotation):
+                    self._scene.add_obb(ann)
+                else:
+                    self._scene.add_bbox(ann)
+            
+            self._canvas.fit_in_view()
+            self._update_image_label()
+            self._annotation_panel.set_annotations(image.annotations)
+    
+    def _next_image(self):
+        """Go to next image."""
+        if self._project:
+            # Auto-accept in-progress tool work before changing image index
+            if self._current_tool:
+                self._current_tool.on_image_changing()
+            if self._project.next_image():
+                self._load_current_image()
+    
+    def _prev_image(self):
+        """Go to previous image."""
+        if self._project:
+            # Auto-accept in-progress tool work before changing image index
+            if self._current_tool:
+                self._current_tool.on_image_changing()
+            if self._project.prev_image():
+                self._load_current_image()
+    
+    # Annotation handling
+    def _on_polygon_created(self, annotation: PolygonAnnotation):
+        """Handle new polygon from tool."""
+        print(f"[MainWindow] _on_polygon_created called with annotation id={annotation.id}")
+        if not self._project or not self._project.current_image:
+            print("[MainWindow] No project/image, returning")
+            return
+        
+        # Use undo command
+        print(f"[MainWindow] Pushing CreatePolygonCommand")
+        cmd = CreatePolygonCommand(annotation, self._handle_command)
+        self._undo_stack.push(cmd)
+    
+    def _on_bbox_created(self, annotation: BBoxAnnotation):
+        """Handle new bbox from tool."""
+        if not self._project or not self._project.current_image:
+            return
+        
+        cmd = CreateBBoxCommand(annotation, self._handle_command)
+        self._undo_stack.push(cmd)
+    
+    def _on_obb_created(self, annotation: OBBAnnotation):
+        """Handle new OBB from tool."""
+        if not self._project or not self._project.current_image:
+            return
+        
+        cmd = CreateOBBCommand(annotation, self._handle_command)
+        self._undo_stack.push(cmd)
+    
+    def _handle_command(self, action: str, *args):
+        """Handle undo/redo command callbacks."""
+        print(f"[MainWindow] _handle_command called: action={action}")
+        if not self._project or not self._project.current_image:
+            return
+        
+        image = self._project.current_image
+        
+        if action == "create_polygon":
+            annotation = args[0]
+            print(f"[MainWindow] Adding polygon {annotation.id} to image and scene")
+            image.add_annotation(annotation)
+            self._scene.add_polygon(annotation)
+        
+        elif action == "delete_polygon":
+            ann_id = args[0]
+            image.remove_annotation(ann_id)
+            self._scene.remove_polygon(ann_id)
+        
+        elif action == "create_bbox":
+            annotation = args[0]
+            image.add_annotation(annotation)
+            self._scene.add_bbox(annotation)
+        
+        elif action == "delete_bbox":
+            ann_id = args[0]
+            image.remove_annotation(ann_id)
+            self._scene.remove_bbox(ann_id)
+        
+        elif action == "create_obb":
+            annotation = args[0]
+            image.add_annotation(annotation)
+            self._scene.add_obb(annotation)
+        
+        elif action == "delete_obb":
+            ann_id = args[0]
+            image.remove_annotation(ann_id)
+            self._scene.remove_obb(ann_id)
+        
+        print(f"[MainWindow] Updating annotation panel with {len(image.annotations)} annotations")
+        self._annotation_panel.set_annotations(image.annotations)
+        self._update_save_state(clean=False)
+        
+        # After deletion, clean up orphaned classes
+        if action.startswith("delete_"):
+            self._cleanup_orphaned_classes()
+    
+    def _cleanup_orphaned_classes(self):
+        """Remove classes that no longer have any annotations using them."""
+        if not self._project:
+            return
+        
+        # Collect all class IDs still in use across all images
+        used_class_ids = set()
+        for img in self._project.images:
+            for ann in img.annotations:
+                used_class_ids.add(ann.class_id)
+        
+        # Find orphaned classes
+        orphaned = [c for c in self._project.classes if c.id not in used_class_ids]
+        if not orphaned:
+            return
+        
+        # Remove orphaned classes
+        self._project.classes = [c for c in self._project.classes if c.id in used_class_ids]
+        self._class_panel.set_classes(self._project.classes)
+        self._properties_panel.set_classes(self._project.classes)
+        
+        for c in orphaned:
+            print(f"[MainWindow] Removed orphaned class: [{c.id}] {c.name}")
+    
+    def _on_annotation_selected(self, ann_id: str):
+        """Handle annotation selection from scene (scene already updated visuals)."""
+        # Track selected annotation
+        self._selected_annotation_id = ann_id
+        
+        # Don't call self._scene.select_annotation - it already did the selection
+        # Just update other panels
+        self._annotation_panel.select_annotation(ann_id)
+        
+        if self._project and self._project.current_image:
+            ann = self._project.current_image.get_annotation(ann_id)
+            self._properties_panel.set_annotation(ann)
+            
+            # Highlight corresponding class in the class panel
+            if ann:
+                self._class_panel.select_class_by_id(ann.class_id)
+                self._scene._show_vertex_handles(ann)
+    
+    def _on_annotation_panel_selected(self, ann_id: str):
+        """Handle annotation selection from panel (need to update scene visuals)."""
+        # Track selected annotation
+        self._selected_annotation_id = ann_id
+        
+        # Tell scene to update visual selection (deselect previous, select new)
+        self._scene.select_annotation(ann_id)
+        
+        if self._project and self._project.current_image:
+            ann = self._project.current_image.get_annotation(ann_id)
+            self._properties_panel.set_annotation(ann)
+            
+            # Highlight corresponding class in the class panel
+            if ann:
+                self._class_panel.select_class_by_id(ann.class_id)
+                self._scene._show_vertex_handles(ann)
+    
+    def _on_visibility_changed(self, ann_id: str, visible: bool):
+        """Handle annotation visibility change."""
+        if self._project and self._project.current_image:
+            ann = self._project.current_image.get_annotation(ann_id)
+            if ann:
+                if isinstance(ann, PolygonAnnotation):
+                    self._scene.update_polygon(ann)
+                elif isinstance(ann, OBBAnnotation):
+                    self._scene.update_obb(ann)
+                else:
+                    self._scene.update_bbox(ann)
+    
+    def _on_vertex_moved(self, ann_id: str, vertex_idx: int, x: float, y: float):
+        """Handle vertex move from canvas."""
+        if self._project and self._project.current_image:
+            ann = self._project.current_image.get_annotation(ann_id)
+            if ann and isinstance(ann, PolygonAnnotation):
+                if 0 <= vertex_idx < len(ann.points):
+                    ann.points[vertex_idx] = (x, y)
+                    ann.touch()
+                    self._project.current_image.dirty = True
+                    self._update_save_state(clean=False)
+                    # Update the polygon visual in real-time
+                    self._scene.update_polygon(ann)
+            elif ann and isinstance(ann, BBoxAnnotation):
+                # Map corner index to bbox resize (opposite corner stays fixed)
+                # Corners: 0=TL, 1=TR, 2=BR, 3=BL
+                old_x, old_y = ann.x, ann.y
+                old_r, old_b = ann.x + ann.width, ann.y + ann.height
+                
+                if vertex_idx == 0:    # TL moved
+                    new_x, new_y, new_r, new_b = x, y, old_r, old_b
+                elif vertex_idx == 1:  # TR moved
+                    new_x, new_y, new_r, new_b = old_x, y, x, old_b
+                elif vertex_idx == 2:  # BR moved
+                    new_x, new_y, new_r, new_b = old_x, old_y, x, y
+                elif vertex_idx == 3:  # BL moved
+                    new_x, new_y, new_r, new_b = x, old_y, old_r, y
+                else:
+                    return
+                
+                # Normalize so width/height are positive
+                ann.x = min(new_x, new_r)
+                ann.y = min(new_y, new_b)
+                ann.width = abs(new_r - new_x)
+                ann.height = abs(new_b - new_y)
+                ann.touch()
+                self._project.current_image.dirty = True
+                self._update_save_state(clean=False)
+                self._scene.update_bbox(ann)
+            elif ann and isinstance(ann, OBBAnnotation):
+                if 0 <= vertex_idx < len(ann.points):
+                    ann.points[vertex_idx] = (x, y)
+                    ann.touch()
+                    self._project.current_image.dirty = True
+                    self._update_save_state(clean=False)
+                    self._scene.update_obb(ann)
+    
+    def _on_vertex_added(self, ann_id: str, insert_idx: int, x: float, y: float):
+        """Handle adding a new vertex to polygon."""
+        if not self._project or not self._project.current_image:
+            return
+        
+        ann = self._project.current_image.get_annotation(ann_id)
+        if ann and isinstance(ann, PolygonAnnotation):
+            # Insert new vertex
+            ann.points.insert(insert_idx, (x, y))
+            ann.touch()
+            
+            # Refresh scene
+            self._scene.update_polygon(ann)
+            self._scene._show_vertex_handles(ann)
+            
+            self._project.current_image.dirty = True
+            self._update_save_state(clean=False)
+            print(f"[MainWindow] Added vertex at index {insert_idx}")
+    
+    def _on_vertex_removed(self, ann_id: str, vertex_idx: int):
+        """Handle removing a vertex from polygon."""
+        if not self._project or not self._project.current_image:
+            return
+        
+        ann = self._project.current_image.get_annotation(ann_id)
+        if ann and isinstance(ann, PolygonAnnotation):
+            # Don't allow removing if polygon would become invalid (<3 points)
+            if len(ann.points) <= 3:
+                self._update_status("Cannot remove: polygon needs at least 3 vertices")
+                return
+            
+            if 0 <= vertex_idx < len(ann.points):
+                # Remove vertex
+                ann.points.pop(vertex_idx)
+                ann.touch()
+                
+                # Refresh scene
+                self._scene.update_polygon(ann)
+                self._scene._show_vertex_handles(ann)
+                
+                self._project.current_image.dirty = True
+                self._update_save_state(clean=False)
+                print(f"[MainWindow] Removed vertex at index {vertex_idx}")
+    
+    def _delete_selected(self):
+        """Delete selected annotation."""
+        # Get selection from scene
+        ann_id = self._scene._selected_annotation_id
+        if ann_id:
+            self._delete_annotation(ann_id)
+    
+    def _delete_annotation(self, ann_id: str):
+        """Delete an annotation by ID."""
+        if not self._project or not self._project.current_image:
+            return
+        
+        ann = self._project.current_image.get_annotation(ann_id)
+        if not ann:
+            return
+        
+        if isinstance(ann, PolygonAnnotation):
+            cmd = DeletePolygonCommand(ann, self._handle_command)
+        elif isinstance(ann, OBBAnnotation):
+            cmd = DeleteOBBCommand(ann, self._handle_command)
+        else:
+            from .commands import DeleteBBoxCommand
+            cmd = DeleteBBoxCommand(ann, self._handle_command)
+        
+        self._undo_stack.push(cmd)
+    
+    def _delete_all_annotations(self):
+        """Delete all annotations on current image."""
+        if not self._project or not self._project.current_image:
+            return
+        
+        annotations = self._project.current_image.annotations.copy()
+        if not annotations:
+            return
+        
+        # Confirm deletion
+        reply = QMessageBox.question(
+            self, "Delete All",
+            f"Delete all {len(annotations)} annotations on this image?",
+            QMessageBox.Yes | QMessageBox.No
+        )
+        if reply != QMessageBox.Yes:
+            return
+        
+        # Delete each annotation (with undo support)
+        self._undo_stack.beginMacro("Delete all annotations")
+        for ann in annotations:
+            if isinstance(ann, PolygonAnnotation):
+                cmd = DeletePolygonCommand(ann, self._handle_command)
+            elif isinstance(ann, OBBAnnotation):
+                cmd = DeleteOBBCommand(ann, self._handle_command)
+            else:
+                from .commands import DeleteBBoxCommand
+                cmd = DeleteBBoxCommand(ann, self._handle_command)
+            self._undo_stack.push(cmd)
+        self._undo_stack.endMacro()
+    
+    def _on_class_selected(self, class_id: int, name: str, color: str):
+        """Handle class selection."""
+        # Update tools with selected class
+        for tool in self._tools.values():
+            if hasattr(tool, 'set_class'):
+                tool.set_class(class_id, name, color)
+        
+        if not self._project or not self._project.current_image:
+            return
+        
+        # If an annotation is selected, reassign its label to the clicked class
+        if self._selected_annotation_id:
+            ann = self._project.current_image.get_annotation(self._selected_annotation_id)
+            if ann:
+                ann.class_id = class_id
+                ann.class_name = name
+                ann.color = color
+                ann.touch()
+                
+                # Update scene visual
+                if isinstance(ann, OBBAnnotation):
+                    self._scene.update_obb(ann)
+                elif isinstance(ann, PolygonAnnotation):
+                    self._scene.update_polygon(ann)
+                elif isinstance(ann, BBoxAnnotation):
+                    self._scene.update_bbox(ann)
+                
+                # Refresh panels
+                self._annotation_panel.set_annotations(self._project.current_image.annotations)
+                self._properties_panel.set_annotation(ann)
+                self._update_save_state(clean=False)
+                return
+        
+        # No annotation selected — find and select the first annotation with this class
+        for ann in self._project.current_image.annotations:
+            if ann.class_id == class_id:
+                self._selected_annotation_id = ann.id
+                self._scene.select_annotation(ann.id)
+                self._annotation_panel.select_annotation(ann.id)
+                self._properties_panel.set_annotation(ann)
+                self._scene._show_vertex_handles(ann)
+                break
+    
+    def _on_class_added(self, class_def):
+        """Handle new class added."""
+        if self._project:
+            # Add to project if not already there
+            if not self._project.get_class_by_id(class_def.id):
+                self._project.classes.append(class_def)
+            self._properties_panel.set_classes(self._project.classes)
+            self._update_save_state(clean=False)
+            print(f"[MainWindow] Class added: {class_def.name}")
+    
+    def _on_class_removed(self, class_id: int):
+        """Handle class removed — delete all annotations using this class."""
+        if not self._project:
+            return
+        
+        # Count affected annotations
+        affected_count = 0
+        for img in self._project.images:
+            for ann in img.annotations:
+                if ann.class_id == class_id:
+                    affected_count += 1
+        
+        if affected_count > 0:
+            reply = QMessageBox.question(
+                self, "Delete Class",
+                f"{affected_count} annotation(s) use this class.\n"
+                f"Delete the class and all its annotations?",
+                QMessageBox.Yes | QMessageBox.No
+            )
+            if reply != QMessageBox.Yes:
+                # User cancelled — restore the class panel
+                self._class_panel.set_classes(self._project.classes)
+                return
+            
+            # Remove annotations using this class from all images
+            for img in self._project.images:
+                img.annotations = [a for a in img.annotations if a.class_id != class_id]
+            
+            # Remove from canvas for current image
+            if self._project.current_image:
+                self._scene.clear_annotations()
+                for ann in self._project.current_image.annotations:
+                    if isinstance(ann, OBBAnnotation):
+                        self._scene.add_obb(ann)
+                    elif isinstance(ann, PolygonAnnotation):
+                        self._scene.add_polygon(ann)
+                    elif isinstance(ann, BBoxAnnotation):
+                        self._scene.add_bbox(ann)
+                self._annotation_panel.set_annotations(self._project.current_image.annotations)
+        
+        # Clear selection if it was on this class
+        self._selected_annotation_id = None
+        
+        self._project.classes = [c for c in self._project.classes if c.id != class_id]
+        self._properties_panel.set_classes(self._project.classes)
+        self._properties_panel.set_annotation(None)
+        self._update_save_state(clean=False)
+        print(f"[MainWindow] Class removed: id={class_id}, deleted {affected_count} annotation(s)")
+    
+    def _on_class_modified(self, class_def):
+        """Handle class modified."""
+        if self._project:
+            # Update existing class
+            for i, c in enumerate(self._project.classes):
+                if c.id == class_def.id:
+                    self._project.classes[i] = class_def
+                    break
+            
+            # Update annotations across ALL images with this class
+            for img in self._project.images:
+                for ann in img.annotations:
+                    if ann.class_id == class_def.id:
+                        ann.class_name = class_def.name
+                        ann.color = class_def.color
+            
+            if self._project.current_image:
+                # Refresh annotation panel
+                self._annotation_panel.set_annotations(self._project.current_image.annotations)
+                
+                # Refresh scene visuals for current image
+                for ann in self._project.current_image.annotations:
+                    if ann.class_id == class_def.id:
+                        if isinstance(ann, OBBAnnotation):
+                            self._scene.update_obb(ann)
+                        elif isinstance(ann, PolygonAnnotation):
+                            self._scene.update_polygon(ann)
+                        elif isinstance(ann, BBoxAnnotation):
+                            self._scene.update_bbox(ann)
+            
+            self._properties_panel.set_classes(self._project.classes)
+            self._update_save_state(clean=False)
+            print(f"[MainWindow] Class modified: {class_def.name}")
+    
+    # Export
+    def _export_yolo_detection(self):
+        """Export to YOLO detection format."""
+        if not self._project:
+            return
+        
+        path = QFileDialog.getExistingDirectory(self, "Export YOLO Detection")
+        if path:
+            # Debug: log annotation counts before export
+            for img in self._project.images:
+                print(f"[Export Debug] {img.filename}: {len(img.annotations)} annotations")
+                for ann in img.annotations:
+                    print(f"  - {ann.id[:8]}... class_id={ann.class_id} class_name={ann.class_name}")
+            if YOLOExporter.export_detection(self._project, path):
+                QMessageBox.information(self, "Export", "YOLO detection export complete!")
+            else:
+                QMessageBox.warning(self, "Export", "Export failed!")
+    
+    def _export_yolo_segmentation(self):
+        """Export to YOLO segmentation format."""
+        if not self._project:
+            return
+        
+        path = QFileDialog.getExistingDirectory(self, "Export YOLO Segmentation")
+        if path:
+            # Debug: log annotation counts before export
+            for img in self._project.images:
+                print(f"[Export Debug] {img.filename}: {len(img.annotations)} annotations")
+                for ann in img.annotations:
+                    print(f"  - {ann.id[:8]}... class_id={ann.class_id} class_name={ann.class_name} type={type(ann).__name__}")
+            if YOLOExporter.export_segmentation(self._project, path):
+                QMessageBox.information(self, "Export", "YOLO segmentation export complete!")
+            else:
+                QMessageBox.warning(self, "Export", "Export failed!")
+    
+    def _export_coco(self):
+        """Export to COCO JSON."""
+        if not self._project:
+            return
+        
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export COCO JSON", "", "JSON Files (*.json)"
+        )
+        if path:
+            if COCOExporter.export(self._project, path):
+                QMessageBox.information(self, "Export", "COCO export complete!")
+            else:
+                QMessageBox.warning(self, "Export", "Export failed!")
+    
+    def _export_sam2(self):
+        """Export to SAM 2 format."""
+        if not self._project:
+            return
+        
+        path = QFileDialog.getExistingDirectory(self, "Export SAM 2 Format")
+        if path:
+            if SAM2Exporter.export(self._project, path):
+                QMessageBox.information(self, "Export", "SAM 2 export complete!")
+            else:
+                QMessageBox.warning(self, "Export", "Export failed!")
+    
+    def _export_yolo_obb(self):
+        """Export to YOLO OBB format."""
+        if not self._project:
+            return
+        
+        path = QFileDialog.getExistingDirectory(self, "Export YOLO OBB")
+        if path:
+            if YOLOExporter.export_obb(self._project, path):
+                QMessageBox.information(self, "Export", "YOLO OBB export complete!")
+            else:
+                QMessageBox.warning(self, "Export", "Export failed!")
+    
+    def _import_yolo_labels(self):
+        """Import YOLO labels from a file."""
+        if not self._project or not self._project.current_image:
+            QMessageBox.warning(self, "Import", "No image loaded")
+            return
+        
+        image = self._project.current_image
+        
+        # First try to find label file automatically
+        label_file = YOLOExporter.find_label_file(image.path)
+        
+        if label_file:
+            reply = QMessageBox.question(
+                self, "Import YOLO Labels",
+                f"Found label file:\n{label_file}\n\nImport these labels?",
+                QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel
+            )
+            if reply == QMessageBox.Cancel:
+                return
+            elif reply == QMessageBox.No:
+                label_file = None
+        
+        # Browse for file if not found or user clicked No
+        if not label_file:
+            label_file, _ = QFileDialog.getOpenFileName(
+                self, "Select YOLO Label File", "", "Text Files (*.txt)"
+            )
+            if not label_file:
+                return
+        
+        # Get class names from project
+        class_names = [c.name for c in sorted(self._project.classes, key=lambda x: x.id)]
+        
+        # Import labels (now returns tuple)
+        annotations, discovered_class_ids = YOLOExporter.import_labels(label_file, image, class_names)
+        
+        if not annotations:
+            QMessageBox.warning(self, "Import", "No valid annotations found in file")
+            return
+        
+        # Auto-create missing classes from discovered IDs
+        classes_created = 0
+        for cid in sorted(discovered_class_ids):
+            if not self._project.get_class_by_id(cid):
+                cls = ClassDefinition(cid, f"class_{cid}")
+                self._project.classes.append(cls)
+                classes_created += 1
+        
+        if classes_created > 0:
+            # Sort classes by ID for consistency
+            self._project.classes.sort(key=lambda c: c.id)
+            self._class_panel.set_classes(self._project.classes)
+            self._properties_panel.set_classes(self._project.classes)
+        
+        # Add annotations to image and scene
+        for ann in annotations:
+            # Map class color and name from project
+            project_class = self._project.get_class_by_id(ann.class_id)
+            if project_class:
+                ann.color = project_class.color
+                ann.class_name = project_class.name
+            
+            image.add_annotation(ann)
+            
+            if isinstance(ann, PolygonAnnotation):
+                self._scene.add_polygon(ann)
+            else:
+                self._scene.add_bbox(ann)
+        
+        self._annotation_panel.set_annotations(image.annotations)
+        self._update_save_state(clean=False)
+        
+        msg = f"Imported {len(annotations)} annotations"
+        if classes_created > 0:
+            msg += f" ({classes_created} new class(es) created)"
+        QMessageBox.information(self, "Import", msg)
+    
+    def _import_yolo_obb_labels(self):
+        """Import YOLO OBB labels from a file."""
+        if not self._project or not self._project.current_image:
+            QMessageBox.warning(self, "Import", "No image loaded")
+            return
+        
+        image = self._project.current_image
+        
+        # First try to find label file automatically
+        label_file = YOLOExporter.find_label_file(image.path)
+        
+        if label_file:
+            reply = QMessageBox.question(
+                self, "Import YOLO OBB Labels",
+                f"Found label file:\n{label_file}\n\nImport these labels as OBB?",
+                QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel
+            )
+            if reply == QMessageBox.Cancel:
+                return
+            elif reply == QMessageBox.No:
+                label_file = None
+        
+        # Browse for file if not found or user clicked No
+        if not label_file:
+            label_file, _ = QFileDialog.getOpenFileName(
+                self, "Select YOLO OBB Label File", "", "Text Files (*.txt)"
+            )
+            if not label_file:
+                return
+        
+        # Get class names from project
+        class_names = [c.name for c in sorted(self._project.classes, key=lambda x: x.id)]
+        
+        # Import labels (now returns tuple)
+        annotations, discovered_class_ids = YOLOExporter.import_obb_labels(label_file, image, class_names)
+        
+        if not annotations:
+            QMessageBox.warning(self, "Import", "No valid OBB annotations found in file")
+            return
+        
+        # Auto-create missing classes from discovered IDs
+        classes_created = 0
+        for cid in sorted(discovered_class_ids):
+            if not self._project.get_class_by_id(cid):
+                cls = ClassDefinition(cid, f"class_{cid}")
+                self._project.classes.append(cls)
+                classes_created += 1
+        
+        if classes_created > 0:
+            self._project.classes.sort(key=lambda c: c.id)
+            self._class_panel.set_classes(self._project.classes)
+            self._properties_panel.set_classes(self._project.classes)
+        
+        # Add annotations to image and scene
+        for ann in annotations:
+            # Map class color and name from project
+            project_class = self._project.get_class_by_id(ann.class_id)
+            if project_class:
+                ann.color = project_class.color
+                ann.class_name = project_class.name
+            
+            image.add_annotation(ann)
+            self._scene.add_obb(ann)
+        
+        self._annotation_panel.set_annotations(image.annotations)
+        self._update_save_state(clean=False)
+        
+        msg = f"Imported {len(annotations)} OBB annotations"
+        if classes_created > 0:
+            msg += f" ({classes_created} new class(es) created)"
+        QMessageBox.information(self, "Import", msg)
+    
+    def _import_sam2_labels(self):
+        """Import SAM 2 labels from a JSON file."""
+        if not self._project or not self._project.current_image:
+            QMessageBox.warning(self, "Import", "No image loaded")
+            return
+        
+        image = self._project.current_image
+        
+        # First try to find label file automatically
+        label_file = SAM2Exporter.find_label_file(image.path)
+        
+        if label_file:
+            reply = QMessageBox.question(
+                self, "Import SAM 2 Labels",
+                f"Found label file:\n{label_file}\n\nImport these labels?",
+                QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel
+            )
+            if reply == QMessageBox.Cancel:
+                return
+            elif reply == QMessageBox.No:
+                label_file = None
+        
+        # Browse for file if not found or user clicked No
+        if not label_file:
+            label_file, _ = QFileDialog.getOpenFileName(
+                self, "Select SAM 2 Label File", "", "JSON Files (*.json)"
+            )
+            if not label_file:
+                return
+        
+        # Get class names from project
+        class_names = [c.name for c in sorted(self._project.classes, key=lambda x: x.id)]
+        
+        # Import labels
+        annotations = SAM2Exporter.import_labels(label_file, image, class_names)
+        
+        if not annotations:
+            QMessageBox.warning(self, "Import", "No valid annotations found in file")
+            return
+        
+        # Add annotations to image and scene
+        for ann in annotations:
+            # Map class color from project
+            project_class = self._project.get_class_by_id(ann.class_id)
+            if project_class:
+                ann.color = project_class.color
+                ann.class_name = project_class.name
+            
+            image.add_annotation(ann)
+            self._scene.add_polygon(ann)
+        
+        self._annotation_panel.set_annotations(image.annotations)
+        self._update_save_state(clean=False)
+        QMessageBox.information(self, "Import", f"Imported {len(annotations)} annotations")
+    
+    # SAM
+    def _load_sam_model(self):
+        """Load SAM model checkpoint."""
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select SAM Checkpoint", "", "Model Files (*.pth)"
+        )
+        if path:
+            self._sam_settings.checkpoint_path = path
+            self._sam_service = SamService(self._sam_settings)
+            
+            if self._sam_service.load_model():
+                self._sam_manager = SamInferenceManager(self._sam_service, self)
+                self._sam_manager.result_ready.connect(self._on_sam_result)
+                self._sam_manager.status_changed.connect(self._update_sam_status)
+                
+                # Connect to smart polygon tool
+                smart_tool = self._tools[ToolType.SMART_POLYGON]
+                smart_tool.inference_requested.connect(self._on_sam_requested)
+                
+                self._update_sam_status(self._sam_service.get_device_info())
+            else:
+                QMessageBox.warning(self, "SAM", "Failed to load SAM model")
+    
+    def _show_sam_settings(self):
+        """Show SAM settings dialog."""
+        dialog = SamSettingsDialog(self._sam_settings, self)
+        if dialog.exec():
+            self._sam_settings = dialog.get_settings()
+            # Reload model if checkpoint changed
+            if self._sam_settings.checkpoint_path:
+                self._reload_sam_model()
+    
+    def _reload_sam_model(self):
+        """Reload SAM model with current settings."""
+        self._sam_service = SamService(self._sam_settings)
+        
+        if self._sam_service.load_model():
+            self._sam_manager = SamInferenceManager(self._sam_service, self)
+            self._sam_manager.result_ready.connect(self._on_sam_result)
+            self._sam_manager.status_changed.connect(self._update_sam_status)
+            
+            # Connect to smart polygon tool
+            smart_tool = self._tools[ToolType.SMART_POLYGON]
+            try:
+                smart_tool.inference_requested.disconnect()
+            except RuntimeError:
+                pass  # Not connected
+            smart_tool.inference_requested.connect(self._on_sam_requested)
+            
+            self._update_sam_status(self._sam_service.get_device_info())
+            QMessageBox.information(self, "SAM", "SAM model loaded successfully!")
+        else:
+            QMessageBox.warning(self, "SAM", "Failed to load SAM model. Check console for details.")
+    
+    def _on_sam_requested(self, prompt):
+        """Handle SAM inference request from tool."""
+        if not self._project or not self._project.current_image:
+            return
+        
+        if not self._sam_manager:
+            self._update_status("SAM not loaded. Use SAM → Load SAM Model first")
+            return
+        
+        # Capture the session ID before making the request
+        smart_tool = self._tools[ToolType.SMART_POLYGON]
+        self._pending_sam_session = smart_tool.get_current_session()
+        
+        self._sam_manager.request_inference(
+            self._project.current_image.path,
+            prompt.positive_points,
+            prompt.negative_points,
+            prompt.box,
+        )
+    
+    def _on_sam_result(self, result):
+        """Handle SAM inference result."""
+        smart_tool = self._tools[ToolType.SMART_POLYGON]
+        if result.success and result.polygons:
+            # Pass the session ID to filter stale results
+            session_id = getattr(self, '_pending_sam_session', -1)
+            smart_tool.set_mask_candidates(result.polygons, session_id)
+    
+    def _update_sam_status(self, status: str):
+        """Update SAM status in status bar."""
+        self._sam_label.setText(f"SAM: {status}")
+    
+    # SAM3 Text Segmentation
+    def _show_sam3_text_dialog(self):
+        """Show SAM3 text segmentation dialog."""
+        if not self._project or not self._project.current_image:
+            QMessageBox.warning(self, "SAM3", "Please open an image first")
+            return
+        
+        # Load model if not loaded
+        if not self._sam3_text_service.is_loaded:
+            self._update_sam_status("Loading SAM3 model...")
+            if not self._sam3_text_service.load_model():
+                QMessageBox.warning(
+                    self, "SAM3", 
+                    "Failed to load SAM3 model.\n\n"
+                    "Make sure the checkpoint exists at:\n"
+                    f"{self._sam3_text_settings.checkpoint_path}\n\n"
+                    "And that you have ultralytics installed with SAM3 support."
+                )
+                self._update_sam_status("SAM3 load failed")
+                return
+            
+            # Setup inference manager
+            self._sam3_text_manager = Sam3TextInferenceManager(self._sam3_text_service, self)
+            self._sam3_text_manager.result_ready.connect(self._on_sam3_text_result)
+            self._sam3_text_manager.status_changed.connect(self._update_sam_status)
+            self._update_sam_status(self._sam3_text_service.get_device_info())
+        
+        # Create and show dialog
+        from .widgets.sam3_text_dialog import Sam3TextDialog
+        self._sam3_text_dialog = Sam3TextDialog(self)
+        self._sam3_text_dialog.inference_requested.connect(self._on_sam3_text_requested)
+        self._sam3_text_dialog.exec()
+    
+    def _on_sam3_text_requested(self, text_prompts: list, confidence: float):
+        """Handle SAM3 text inference request from dialog."""
+        if not self._project or not self._project.current_image:
+            return
+        
+        if not self._sam3_text_manager:
+            if self._sam3_text_dialog:
+                self._sam3_text_dialog.on_inference_complete(False, "SAM3 not initialized")
+            return
+        
+        # Update confidence in settings
+        self._sam3_text_settings.confidence = confidence
+        
+        # Request inference
+        self._sam3_text_manager.request_inference(
+            self._project.current_image.path,
+            text_prompts,
+        )
+    
+    def _on_sam3_text_result(self, result):
+        """Handle SAM3 text inference result."""
+        if not self._project or not self._project.current_image:
+            if self._sam3_text_dialog:
+                self._sam3_text_dialog.on_inference_complete(False, "No image loaded")
+            self._sam3_panel.set_predicting(False)
+            self._sam3_panel.set_status("No image loaded", is_error=True)
+            return
+        
+        if not result.success:
+            if self._sam3_text_dialog:
+                self._sam3_text_dialog.on_inference_complete(False, result.error)
+            self._sam3_panel.set_predicting(False)
+            self._sam3_panel.set_status(result.error, is_error=True)
+            return
+        
+        if not result.polygons:
+            if self._sam3_text_dialog:
+                self._sam3_text_dialog.on_inference_complete(False, "No objects found")
+            self._sam3_panel.set_predicting(False)
+            self._sam3_panel.set_status("No objects found matching prompt", is_error=True)
+            return
+        
+        # Create annotations from polygons
+        image = self._project.current_image
+        annotations_created = 0
+        
+        # Get current class from class panel
+        current_class = self._class_panel.get_selected_class()
+        
+        for i, polygon_points in enumerate(result.polygons):
+            if len(polygon_points) < 3:
+                continue
+            
+            # Create polygon annotation as PROPOSAL
+            annotation = PolygonAnnotation(
+                points=polygon_points,
+                class_id=current_class.id if current_class else 0,
+                class_name=current_class.name if current_class else result.labels[i] if i < len(result.labels) else "object",
+                color=current_class.color if current_class else "#00FF00",
+                source=AnnotationSource.SAM,
+                label_status=LabelStatus.PROPOSED,  # Mark as proposal
+            )
+            
+            # Add annotation using command for undo support
+            cmd = CreatePolygonCommand(annotation, self._handle_command)
+            self._undo_stack.push(cmd)
+            annotations_created += 1
+        
+        if self._sam3_text_dialog:
+            self._sam3_text_dialog.on_inference_complete(True)
+        
+        # Update panel status
+        self._sam3_panel.set_predicting(False)
+        self._sam3_panel.set_status(f"Created {annotations_created} proposals")
+        self._sam3_panel.set_proposal_count(annotations_created)
+        
+        self._update_status(f"Created {annotations_created} SAM3 proposals - Accept or reject in SAM3 panel")
+    
+    def _on_sam3_panel_predict(self, text_prompts: list, confidence: float):
+        """Handle SAM3 prediction request from the panel dock widget."""
+        if not self._project or not self._project.current_image:
+            self._sam3_panel.set_status("Please open an image first", is_error=True)
+            self._sam3_panel.set_predicting(False)
+            return
+        
+        # Load model if not loaded
+        if not self._sam3_text_service.is_loaded:
+            self._sam3_panel.set_status("Loading SAM3 model...")
+            self._sam3_panel.set_predicting(True)
+            
+            if not self._sam3_text_service.load_model():
+                self._sam3_panel.set_predicting(False)
+                self._sam3_panel.set_status(
+                    f"Failed to load model from {self._sam3_text_settings.checkpoint_path}",
+                    is_error=True
+                )
+                return
+            
+            # Setup inference manager
+            self._sam3_text_manager = Sam3TextInferenceManager(self._sam3_text_service, self)
+            self._sam3_text_manager.result_ready.connect(self._on_sam3_text_result)
+            self._sam3_text_manager.status_changed.connect(self._update_sam_status)
+            self._update_sam_status(self._sam3_text_service.get_device_info())
+        
+        # Update panel state
+        self._sam3_panel.set_predicting(True)
+        self._sam3_panel.set_status(f"Segmenting: {', '.join(text_prompts)}")
+        
+        # Update confidence in settings
+        self._sam3_text_settings.confidence = confidence
+        
+        # Request inference
+        self._sam3_text_manager.request_inference(
+            self._project.current_image.path,
+            text_prompts,
+        )
+
+    # UI updates
+    def _update_ui(self):
+        """Update all UI elements."""
+        if self._project:
+            self._class_panel.set_classes(self._project.classes)
+            self._properties_panel.set_classes(self._project.classes)
+            self._update_image_label()
+            self._update_title()
+            
+            if self._project.classes:
+                cls = self._project.classes[0]
+                self._on_class_selected(cls.id, cls.name, cls.color)
+    
+    def _update_title(self):
+        """Update window title with project name."""
+        if self._project and self._project.name:
+            self.setWindowTitle(f"Image Annotator — {self._project.name}")
+        else:
+            self.setWindowTitle("Image Annotator")
+    
+    def _update_image_label(self):
+        """Update image info in status bar."""
+        if self._project and self._project.current_image:
+            idx = self._project.current_image_index + 1
+            total = len(self._project.images)
+            name = self._project.current_image.filename
+            self._image_label.setText(f"{idx}/{total}: {name}")
+        else:
+            self._image_label.setText("No image")
+    
+    def _update_save_state(self, clean: bool):
+        """Update save state indicator."""
+        if clean:
+            self._save_label.setStyleSheet("color: green;")
+            self._save_label.setToolTip("All changes saved")
+        else:
+            self._save_label.setStyleSheet("color: orange;")
+            self._save_label.setToolTip("Unsaved changes")
+    
+    def _update_status(self, message: str):
+        """Update status bar message."""
+        self._status_bar.showMessage(message, 3000)
+    
+    @Slot(float)
+    def _on_zoom_changed(self, zoom: float):
+        """Handle zoom level change."""
+        self._zoom_label.setText(f"{zoom:.0f}%")
+    
+    # YOLO Prediction
+    def _predict_with_yolo(self):
+        """Run YOLO prediction on current image."""
+        if not self._project or not self._project.current_image:
+            QMessageBox.warning(self, "YOLO", "No image loaded")
+            return
+        
+        # Get settings from panel
+        settings = self._yolo_panel.get_settings()
+        if not settings.weights_path:
+            QMessageBox.warning(self, "YOLO", "No YOLO weights configured. Set weights in the YOLO panel.")
+            return
+        
+        # Update service settings
+        self._yolo_settings = settings
+        self._yolo_service = YoloService(self._yolo_settings)
+        
+        # Create inference manager if needed
+        if self._yolo_manager is None:
+            self._yolo_manager = YoloInferenceManager(self._yolo_service, self)
+            self._yolo_manager.result_ready.connect(self._on_yolo_result)
+            self._yolo_manager.status_changed.connect(self._update_status)
+            self._yolo_manager.prediction_started.connect(lambda: self._yolo_panel.set_predicting(True))
+            self._yolo_manager.prediction_finished.connect(lambda: self._yolo_panel.set_predicting(False))
+        else:
+            self._yolo_manager.yolo_service = self._yolo_service
+        
+        # Request inference
+        self._yolo_manager.request_inference(self._project.current_image.path)
+    
+    def _on_yolo_result(self, result):
+        """Handle YOLO inference result."""
+        if not result.success or not result.result:
+            return
+        
+        if not self._project or not self._project.current_image:
+            return
+        
+        image = self._project.current_image
+        yolo_result = result.result
+        
+        # Convert predictions to proposed annotations
+        for pred in yolo_result.predictions:
+            # Map model class to project class
+            project_class = self._map_yolo_class(pred.class_id, pred.class_name)
+            
+            if pred.polygon and self._yolo_settings.output_type in ("polygon", "both"):
+                # Create polygon annotation
+                ann = PolygonAnnotation(
+                    class_id=project_class[0],
+                    class_name=project_class[1],
+                    color=project_class[2],
+                    source=AnnotationSource.YOLO,
+                    label_status=LabelStatus.PROPOSED,
+                    confidence=pred.confidence,
+                    model_name=yolo_result.model_name,
+                    weights_hash=yolo_result.weights_hash,
+                    inference_settings=yolo_result.inference_settings,
+                    points=pred.polygon,
+                )
+                image.add_annotation(ann)
+                self._scene.add_polygon(ann)
+            
+            elif self._yolo_settings.output_type in ("bbox", "both"):
+                # Create bbox annotation
+                ann = BBoxAnnotation(
+                    class_id=project_class[0],
+                    class_name=project_class[1],
+                    color=project_class[2],
+                    source=AnnotationSource.YOLO,
+                    label_status=LabelStatus.PROPOSED,
+                    confidence=pred.confidence,
+                    model_name=yolo_result.model_name,
+                    weights_hash=yolo_result.weights_hash,
+                    inference_settings=yolo_result.inference_settings,
+                    x=pred.bbox[0],
+                    y=pred.bbox[1],
+                    width=pred.bbox[2],
+                    height=pred.bbox[3],
+                )
+                image.add_annotation(ann)
+                self._scene.add_bbox(ann)
+        
+        self._annotation_panel.set_annotations(image.annotations)
+        self._update_save_state(clean=False)
+        self._update_status(f"YOLO: {len(yolo_result.predictions)} predictions added as proposals")
+    
+    def _map_yolo_class(self, model_class_id: int, model_class_name: str):
+        """Map YOLO model class to project class."""
+        # Try to find matching project class by name
+        if self._project:
+            for cls in self._project.classes:
+                if cls.name.lower() == model_class_name.lower():
+                    return (cls.id, cls.name, cls.color)
+        
+        # Fall back to first class or create placeholder
+        if self._project and self._project.classes:
+            cls = self._project.classes[0]
+            return (cls.id, cls.name, cls.color)
+        
+        return (model_class_id, model_class_name, "#FF6B6B")
+    
+    def _on_yolo_settings_changed(self, settings):
+        """Handle YOLO settings change from panel."""
+        self._yolo_settings = settings
+    
+    def _accept_all_proposals(self):
+        """Accept all proposed annotations."""
+        if not self._project or not self._project.current_image:
+            return
+        
+        proposals = [a for a in self._project.current_image.annotations if a.is_proposed]
+        if not proposals:
+            return
+        
+        cmd = AcceptAllProposalsCommand(proposals, self._handle_proposal_command)
+        self._undo_stack.push(cmd)
+    
+    def _reject_all_proposals(self):
+        """Reject all proposed annotations."""
+        if not self._project or not self._project.current_image:
+            return
+        
+        proposals = [a for a in self._project.current_image.annotations if a.is_proposed]
+        if not proposals:
+            return
+        
+        cmd = RejectAllProposalsCommand(proposals, self._handle_proposal_command)
+        self._undo_stack.push(cmd)
+    
+    def _handle_proposal_command(self, action: str, *args):
+        """Handle proposal accept/reject commands."""
+        if not self._project or not self._project.current_image:
+            return
+        
+        image = self._project.current_image
+        
+        if action == "accept_proposal":
+            ann_id = args[0]
+            ann = image.get_annotation(ann_id)
+            if ann:
+                ann.label_status = LabelStatus.ACCEPTED
+                # Update visual
+                if isinstance(ann, PolygonAnnotation):
+                    self._scene.update_polygon(ann)
+                else:
+                    self._scene.update_bbox(ann)
+        
+        elif action == "unaccept_proposal":
+            ann_id = args[0]
+            ann = image.get_annotation(ann_id)
+            if ann:
+                ann.label_status = LabelStatus.PROPOSED
+                if isinstance(ann, PolygonAnnotation):
+                    self._scene.update_polygon(ann)
+                else:
+                    self._scene.update_bbox(ann)
+        
+        elif action == "reject_proposal":
+            ann = args[0]
+            image.remove_annotation(ann.id)
+            if isinstance(ann, PolygonAnnotation):
+                self._scene.remove_polygon(ann.id)
+            else:
+                self._scene.remove_bbox(ann.id)
+        
+        elif action == "restore_proposal":
+            ann = args[0]
+            image.add_annotation(ann)
+            if isinstance(ann, PolygonAnnotation):
+                self._scene.add_polygon(ann)
+            else:
+                self._scene.add_bbox(ann)
+        
+        self._annotation_panel.set_annotations(image.annotations)
+        self._update_save_state(clean=False)
+        
+        # Update SAM3 panel proposal count
+        proposal_count = sum(1 for a in image.annotations if a.is_proposed)
+        self._sam3_panel.set_proposal_count(proposal_count)
+    
+    # Event overrides
+    def closeEvent(self, event: QCloseEvent):
+        """Handle window close."""
+        if not self._confirm_discard():
+            event.ignore()
+            return
+        
+        self._autosave_timer.stop()
+        self._save_state()
+        event.accept()
+    
+    def keyPressEvent(self, event):
+        """Forward key events to active tool."""
+        if self._current_tool:
+            self._current_tool.key_press(event)
+        super().keyPressEvent(event)
+    
+    def keyReleaseEvent(self, event):
+        """Forward key events to active tool."""
+        if self._current_tool:
+            self._current_tool.key_release(event)
+        super().keyReleaseEvent(event)
+    
+    def _show_data_generator(self):
+        """Show the data generation dialog."""
+        dialog = DataGeneratorDialog(self)
+        dialog.exec()
+

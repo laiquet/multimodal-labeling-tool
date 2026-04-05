@@ -1,0 +1,848 @@
+"""
+Export functionality for YOLO and COCO formats.
+"""
+import json
+import os
+from pathlib import Path
+from typing import List, Dict, Optional
+from datetime import datetime
+
+from ..models import Project, ImageEntry, PolygonAnnotation, BBoxAnnotation, OBBAnnotation
+
+
+class YOLOExporter:
+    """
+    Export annotations to YOLO format.
+    
+    Detection format: class cx cy w h (normalized)
+    Segmentation format: class x1 y1 x2 y2 ... (normalized polygon)
+    """
+    
+    @classmethod
+    def export_detection(cls, project: Project, output_dir: str) -> bool:
+        """Export to YOLO detection format."""
+        try:
+            output_path = Path(output_dir)
+            labels_dir = output_path / "labels"
+            labels_dir.mkdir(parents=True, exist_ok=True)
+            
+            # Write class names
+            cls._write_classes(project, output_path)
+            
+            # Export each image
+            for image in project.images:
+                if not image.annotations:
+                    continue
+                
+                label_file = labels_dir / (Path(image.filename).stem + ".txt")
+                lines = []
+                
+                for ann in image.annotations:
+                    if isinstance(ann, PolygonAnnotation):
+                        # Convert polygon to bbox
+                        bbox = ann.get_bounding_box()
+                        x, y, w, h = bbox
+                    else:
+                        x, y, w, h = ann.x, ann.y, ann.width, ann.height
+                    
+                    # Normalize coordinates
+                    if image.width > 0 and image.height > 0:
+                        cx = (x + w/2) / image.width
+                        cy = (y + h/2) / image.height
+                        nw = w / image.width
+                        nh = h / image.height
+                        
+                        # Clip to bounds
+                        cx = max(0, min(1, cx))
+                        cy = max(0, min(1, cy))
+                        nw = max(0, min(1, nw))
+                        nh = max(0, min(1, nh))
+                        
+                        lines.append(f"{ann.class_id} {cx:.6f} {cy:.6f} {nw:.6f} {nh:.6f}")
+                
+                with open(label_file, 'w') as f:
+                    f.write('\n'.join(lines) + '\n')
+            
+            return True
+            
+        except Exception as e:
+            print(f"Export error: {e}")
+            return False
+    
+    @classmethod
+    def export_segmentation(cls, project: Project, output_dir: str) -> bool:
+        """Export to YOLO segmentation format."""
+        try:
+            output_path = Path(output_dir)
+            labels_dir = output_path / "labels"
+            labels_dir.mkdir(parents=True, exist_ok=True)
+            
+            # Write class names
+            cls._write_classes(project, output_path)
+            
+            # Export each image
+            for image in project.images:
+                if not image.annotations:
+                    continue
+                
+                label_file = labels_dir / (Path(image.filename).stem + ".txt")
+                lines = []
+                
+                for ann in image.annotations:
+                    if isinstance(ann, PolygonAnnotation):
+                        points = ann.points
+                    else:
+                        # Convert bbox to polygon
+                        points = [
+                            (ann.x, ann.y),
+                            (ann.x + ann.width, ann.y),
+                            (ann.x + ann.width, ann.y + ann.height),
+                            (ann.x, ann.y + ann.height),
+                        ]
+                    
+                    if image.width > 0 and image.height > 0:
+                        # Normalize and format
+                        norm_points = []
+                        for px, py in points:
+                            nx = max(0, min(1, px / image.width))
+                            ny = max(0, min(1, py / image.height))
+                            norm_points.extend([f"{nx:.6f}", f"{ny:.6f}"])
+                        
+                        line = f"{ann.class_id} " + " ".join(norm_points)
+                        lines.append(line)
+                
+                with open(label_file, 'w') as f:
+                    f.write('\n'.join(lines) + '\n')
+            
+            return True
+            
+        except Exception as e:
+            print(f"Export error: {e}")
+            return False
+    
+    @classmethod
+    def export_obb(cls, project: Project, output_dir: str) -> bool:
+        """Export to YOLO OBB format.
+        
+        OBB format: class_id x1 y1 x2 y2 x3 y3 x4 y4 (normalized)
+        Each line has 4 corner points of the oriented bounding box.
+        """
+        try:
+            output_path = Path(output_dir)
+            labels_dir = output_path / "labels"
+            labels_dir.mkdir(parents=True, exist_ok=True)
+            
+            # Write class names
+            cls._write_classes(project, output_path)
+            
+            # Export each image
+            for image in project.images:
+                if not image.annotations:
+                    continue
+                
+                label_file = labels_dir / (Path(image.filename).stem + ".txt")
+                lines = []
+                
+                for ann in image.annotations:
+                    if isinstance(ann, OBBAnnotation):
+                        # OBB: use the 4 corner points directly
+                        points = ann.points
+                    elif isinstance(ann, PolygonAnnotation):
+                        # Polygon: use the axis-aligned bounding box corners
+                        bbox = ann.get_bounding_box()
+                        x, y, w, h = bbox
+                        points = [
+                            (x, y), (x + w, y),
+                            (x + w, y + h), (x, y + h)
+                        ]
+                    else:
+                        # BBox: use the 4 corners
+                        points = [
+                            (ann.x, ann.y),
+                            (ann.x + ann.width, ann.y),
+                            (ann.x + ann.width, ann.y + ann.height),
+                            (ann.x, ann.y + ann.height)
+                        ]
+                    
+                    if image.width > 0 and image.height > 0 and len(points) == 4:
+                        # Normalize coordinates
+                        norm_coords = []
+                        for px, py in points:
+                            nx = max(0, min(1, px / image.width))
+                            ny = max(0, min(1, py / image.height))
+                            norm_coords.extend([f"{nx:.6f}", f"{ny:.6f}"])
+                        
+                        line = f"{ann.class_id} " + " ".join(norm_coords)
+                        lines.append(line)
+                
+                with open(label_file, 'w') as f:
+                    f.write('\n'.join(lines) + '\n')
+            
+            return True
+            
+        except Exception as e:
+            print(f"Export error: {e}")
+            return False
+    
+    @classmethod
+    def _write_classes(cls, project: Project, output_path: Path):
+        """Write classes.txt and data.yaml."""
+        # classes.txt
+        classes_file = output_path / "classes.txt"
+        with open(classes_file, 'w') as f:
+            for c in sorted(project.classes, key=lambda x: x.id):
+                f.write(f"{c.name}\n")
+        
+        # data.yaml for YOLO training
+        data_yaml = output_path / "data.yaml"
+        class_names = [c.name for c in sorted(project.classes, key=lambda x: x.id)]
+        
+        with open(data_yaml, 'w') as f:
+            f.write(f"# YOLO Dataset\n")
+            f.write(f"# Generated: {datetime.now().isoformat()}\n\n")
+            f.write(f"path: {output_path}\n")
+            f.write(f"train: images/train\n")
+            f.write(f"val: images/val\n\n")
+            f.write(f"nc: {len(class_names)}\n")
+            f.write(f"names: {class_names}\n")
+    
+    @classmethod
+    def import_labels(cls, label_file: str, image: ImageEntry, 
+                      class_names: Optional[List[str]] = None):
+        """
+        Import YOLO labels from a .txt file.
+        
+        Supports both detection format (class cx cy w h) and 
+        segmentation format (class x1 y1 x2 y2 ...).
+        
+        Args:
+            label_file: Path to the .txt file
+            image: ImageEntry to get dimensions from
+            class_names: Optional list of class names by index
+            
+        Returns:
+            Tuple of (annotations list, discovered_class_ids set)
+        """
+        from ..models import PolygonAnnotation, BBoxAnnotation
+        
+        annotations = []
+        discovered_class_ids = set()
+        
+        if not os.path.exists(label_file):
+            print(f"Label file not found: {label_file}")
+            return annotations, discovered_class_ids
+        
+        if image.width <= 0 or image.height <= 0:
+            print(f"Image dimensions not available: width={image.width}, height={image.height}")
+            return annotations, discovered_class_ids
+        
+        print(f"[YOLO Import] Importing from: {label_file}")
+        print(f"[YOLO Import] Image size: {image.width}x{image.height}")
+        
+        try:
+            with open(label_file, 'r', encoding='utf-8-sig') as f:
+                lines = f.readlines()
+            
+            print(f"[YOLO Import] File has {len(lines)} lines")
+            
+            for line_num, line in enumerate(lines, 1):
+                line = line.strip()
+                if not line:
+                    continue
+                
+                parts = line.split()
+                if len(parts) < 5:
+                    print(f"[YOLO Import] Line {line_num}: skipped (only {len(parts)} parts)")
+                    continue
+                
+                try:
+                    class_id = int(parts[0])
+                    discovered_class_ids.add(class_id)
+                    values = [float(v) for v in parts[1:]]
+                except ValueError as ve:
+                    print(f"[YOLO Import] Line {line_num}: parse error: {ve}")
+                    continue
+                
+                # Handle optional trailing confidence value
+                # YOLO prediction output: class_id x1 y1 x2 y2 ... confidence
+                # Confidence is the last float, making the total count odd
+                confidence = None
+                if len(values) % 2 == 1:
+                    # Odd number of values — last value is confidence
+                    confidence = values[-1]
+                    values = values[:-1]
+                    print(f"[YOLO Import] Line {line_num}: stripped trailing confidence={confidence:.4f}")
+                
+                # Determine if detection (4 values) or segmentation (6+ values)
+                if len(values) == 4:
+                    # Detection format: cx cy w h (normalized)
+                    cx, cy, w, h = values
+                    
+                    # Denormalize
+                    cx *= image.width
+                    cy *= image.height
+                    w *= image.width
+                    h *= image.height
+                    
+                    x = cx - w / 2
+                    y = cy - h / 2
+                    
+                    class_name = class_names[class_id] if class_names and class_id < len(class_names) else f"class_{class_id}"
+                    
+                    ann = BBoxAnnotation(
+                        class_id=class_id,
+                        class_name=class_name,
+                        confidence=confidence,
+                        x=x,
+                        y=y,
+                        width=w,
+                        height=h,
+                    )
+                    annotations.append(ann)
+                    
+                elif len(values) >= 6 and len(values) % 2 == 0:
+                    # Segmentation format: x1 y1 x2 y2 ... (normalized polygon)
+                    points = []
+                    for i in range(0, len(values), 2):
+                        px = values[i] * image.width
+                        py = values[i + 1] * image.height
+                        points.append((px, py))
+                    
+                    if len(points) >= 3:
+                        class_name = class_names[class_id] if class_names and class_id < len(class_names) else f"class_{class_id}"
+                        
+                        ann = PolygonAnnotation(
+                            class_id=class_id,
+                            class_name=class_name,
+                            confidence=confidence,
+                            points=points,
+                        )
+                        annotations.append(ann)
+                else:
+                    print(f"[YOLO Import] Line {line_num}: skipped ({len(values)} values, unrecognized format)")
+            
+            print(f"[YOLO Import] Parsed {len(annotations)} annotations, class IDs: {discovered_class_ids}")
+            return annotations, discovered_class_ids
+            
+        except Exception as e:
+            print(f"YOLO import error: {e}")
+            import traceback
+            traceback.print_exc()
+            return [], set()
+    
+    @classmethod
+    def import_obb_labels(cls, label_file: str, image: ImageEntry, 
+                          class_names: Optional[List[str]] = None):
+        """
+        Import YOLO OBB labels from a .txt file.
+        
+        OBB format: class_id x1 y1 x2 y2 x3 y3 x4 y4 (normalized)
+        
+        Args:
+            label_file: Path to the .txt file
+            image: ImageEntry to get dimensions from
+            class_names: Optional list of class names by index
+            
+        Returns:
+            Tuple of (annotations list, discovered_class_ids set)
+        """
+        annotations = []
+        discovered_class_ids = set()
+        
+        if not os.path.exists(label_file):
+            print(f"Label file not found: {label_file}")
+            return annotations, discovered_class_ids
+        
+        if image.width <= 0 or image.height <= 0:
+            print("Image dimensions not available")
+            return annotations, discovered_class_ids
+        
+        try:
+            with open(label_file, 'r') as f:
+                lines = f.readlines()
+            
+            for line in lines:
+                line = line.strip()
+                if not line:
+                    continue
+                
+                parts = line.split()
+                if len(parts) != 9:  # class_id + 4 pairs of x,y
+                    continue
+                
+                class_id = int(parts[0])
+                discovered_class_ids.add(class_id)
+                values = [float(v) for v in parts[1:]]
+                
+                # Denormalize 4 corner points
+                points = []
+                for i in range(0, 8, 2):
+                    px = values[i] * image.width
+                    py = values[i + 1] * image.height
+                    points.append((px, py))
+                
+                class_name = class_names[class_id] if class_names and class_id < len(class_names) else f"class_{class_id}"
+                
+                ann = OBBAnnotation(
+                    class_id=class_id,
+                    class_name=class_name,
+                    points=points,
+                )
+                annotations.append(ann)
+            
+            return annotations, discovered_class_ids
+            
+        except Exception as e:
+            print(f"YOLO OBB import error: {e}")
+            return [], set()
+
+    @classmethod
+    def find_label_file(cls, image_path: str, labels_dir: Optional[str] = None) -> Optional[str]:
+        """
+        Find the corresponding YOLO label file for an image.
+        
+        Checks:
+        1. Same directory as image with .txt extension
+        2. ../labels/ directory relative to image
+        3. Custom labels_dir if provided
+        """
+        image_path = Path(image_path)
+        stem = image_path.stem
+        
+        # Check same directory
+        same_dir_label = image_path.with_suffix('.txt')
+        if same_dir_label.exists():
+            return str(same_dir_label)
+        
+        # Check ../labels/ directory
+        parent = image_path.parent
+        labels_subdir = parent.parent / "labels" / (stem + ".txt")
+        if labels_subdir.exists():
+            return str(labels_subdir)
+        
+        # Check labels/ subdirectory in same folder
+        labels_subdir2 = parent / "labels" / (stem + ".txt")
+        if labels_subdir2.exists():
+            return str(labels_subdir2)
+        
+        # Check custom labels_dir
+        if labels_dir:
+            custom_label = Path(labels_dir) / (stem + ".txt")
+            if custom_label.exists():
+                return str(custom_label)
+        
+        return None
+
+
+class COCOExporter:
+    """
+    Export/Import COCO format annotations.
+    """
+    
+    @classmethod
+    def export(cls, project: Project, output_file: str) -> bool:
+        """Export to COCO JSON format."""
+        try:
+            coco = {
+                "info": {
+                    "description": project.name,
+                    "version": "1.0",
+                    "year": datetime.now().year,
+                    "date_created": datetime.now().isoformat(),
+                },
+                "licenses": [],
+                "images": [],
+                "annotations": [],
+                "categories": [],
+            }
+            
+            # Categories
+            for c in project.classes:
+                coco["categories"].append({
+                    "id": c.id,
+                    "name": c.name,
+                    "supercategory": "",
+                })
+            
+            # Images and annotations
+            ann_id = 1
+            for img_idx, image in enumerate(project.images):
+                img_id = img_idx + 1
+                
+                coco["images"].append({
+                    "id": img_id,
+                    "file_name": image.filename,
+                    "width": image.width,
+                    "height": image.height,
+                })
+                
+                for ann in image.annotations:
+                    coco_ann = {
+                        "id": ann_id,
+                        "image_id": img_id,
+                        "category_id": ann.class_id,
+                        "iscrowd": 0,
+                    }
+                    
+                    if isinstance(ann, PolygonAnnotation):
+                        # Flatten polygon points
+                        segmentation = []
+                        for x, y in ann.points:
+                            segmentation.extend([x, y])
+                        coco_ann["segmentation"] = [segmentation]
+                        
+                        bbox = ann.get_bounding_box()
+                        coco_ann["bbox"] = list(bbox)
+                        coco_ann["area"] = ann.area
+                    else:
+                        coco_ann["bbox"] = [ann.x, ann.y, ann.width, ann.height]
+                        coco_ann["area"] = ann.area
+                        coco_ann["segmentation"] = []
+                    
+                    coco["annotations"].append(coco_ann)
+                    ann_id += 1
+            
+            with open(output_file, 'w') as f:
+                json.dump(coco, f, indent=2)
+            
+            return True
+            
+        except Exception as e:
+            print(f"COCO export error: {e}")
+            return False
+    
+    @classmethod
+    def import_annotations(cls, coco_file: str, project: Project) -> bool:
+        """Import annotations from COCO JSON."""
+        try:
+            with open(coco_file, 'r') as f:
+                coco = json.load(f)
+            
+            # Build lookup maps
+            cat_map = {c["id"]: c for c in coco.get("categories", [])}
+            img_map = {img["id"]: img for img in coco.get("images", [])}
+            
+            # Update project classes
+            for cat in coco.get("categories", []):
+                if not project.get_class_by_id(cat["id"]):
+                    project.add_class(cat["name"])
+            
+            # Group annotations by image
+            anns_by_image: Dict[int, List] = {}
+            for ann in coco.get("annotations", []):
+                img_id = ann["image_id"]
+                if img_id not in anns_by_image:
+                    anns_by_image[img_id] = []
+                anns_by_image[img_id].append(ann)
+            
+            # Match to project images and import
+            for image in project.images:
+                # Find matching COCO image
+                for img_id, img_data in img_map.items():
+                    if img_data["file_name"] == image.filename:
+                        image.width = img_data.get("width", 0)
+                        image.height = img_data.get("height", 0)
+                        
+                        for ann in anns_by_image.get(img_id, []):
+                            cat = cat_map.get(ann["category_id"], {})
+                            
+                            if ann.get("segmentation") and ann["segmentation"]:
+                                # Polygon annotation
+                                seg = ann["segmentation"][0]
+                                points = [(seg[i], seg[i+1]) 
+                                         for i in range(0, len(seg), 2)]
+                                
+                                poly_ann = PolygonAnnotation(
+                                    class_id=ann["category_id"],
+                                    class_name=cat.get("name", ""),
+                                    points=points,
+                                )
+                                image.add_annotation(poly_ann)
+                            else:
+                                # BBox annotation
+                                bbox = ann["bbox"]
+                                bbox_ann = BBoxAnnotation(
+                                    class_id=ann["category_id"],
+                                    class_name=cat.get("name", ""),
+                                    x=bbox[0],
+                                    y=bbox[1],
+                                    width=bbox[2],
+                                    height=bbox[3],
+                                )
+                                image.add_annotation(bbox_ann)
+                        break
+            
+            return True
+            
+        except Exception as e:
+            print(f"COCO import error: {e}")
+            return False
+
+
+class SAM2Exporter:
+    """
+    Export annotations to SAM 2 format.
+    
+    SAM 2 uses per-image JSON files with RLE-encoded segmentation masks.
+    Format:
+    {
+        "image": {"image_id": int, "file_name": str, "height": int, "width": int, ...},
+        "annotations": [{"id": int, "bbox": [x,y,w,h], "area": float, "segmentation": {"counts": str, "size": [h,w]}}]
+    }
+    """
+    
+    @classmethod
+    def export(cls, project: Project, output_dir: str) -> bool:
+        """Export to SAM 2 format - one JSON file per image."""
+        try:
+            import numpy as np
+            output_path = Path(output_dir)
+            output_path.mkdir(parents=True, exist_ok=True)
+            
+            for img_idx, image in enumerate(project.images):
+                if not image.annotations:
+                    continue
+                
+                # Build image info
+                sam2_data = {
+                    "image": {
+                        "image_id": img_idx + 1,
+                        "license": 1,
+                        "file_name": image.filename,
+                        "height": image.height,
+                        "width": image.width,
+                        "date_captured": datetime.now().isoformat(),
+                    },
+                    "annotations": []
+                }
+                
+                ann_id = 1
+                for ann in image.annotations:
+                    if isinstance(ann, PolygonAnnotation):
+                        # Convert polygon to mask then RLE
+                        mask = cls._polygon_to_mask(
+                            ann.points, image.width, image.height
+                        )
+                        rle = cls._mask_to_rle(mask)
+                        bbox = ann.get_bounding_box()
+                        area = ann.area
+                    else:
+                        # BBox annotation - create rectangular mask
+                        mask = cls._bbox_to_mask(
+                            ann.x, ann.y, ann.width, ann.height,
+                            image.width, image.height
+                        )
+                        rle = cls._mask_to_rle(mask)
+                        bbox = (ann.x, ann.y, ann.width, ann.height)
+                        area = ann.area
+                    
+                    sam2_ann = {
+                        "id": ann_id,
+                        "category_id": ann.class_id,
+                        "bbox": list(bbox),
+                        "area": area,
+                        "segmentation": {
+                            "counts": rle,
+                            "size": [image.height, image.width]
+                        }
+                    }
+                    sam2_data["annotations"].append(sam2_ann)
+                    ann_id += 1
+                
+                # Write JSON file for this image
+                json_file = output_path / (Path(image.filename).stem + ".json")
+                with open(json_file, 'w') as f:
+                    json.dump(sam2_data, f, indent=2)
+            
+            return True
+            
+        except Exception as e:
+            print(f"SAM 2 export error: {e}")
+            import traceback
+            traceback.print_exc()
+            return False
+    
+    @classmethod
+    def _polygon_to_mask(cls, points: list, width: int, height: int):
+        """Convert polygon points to binary mask."""
+        import numpy as np
+        try:
+            import cv2
+            pts = np.array(points, dtype=np.int32).reshape((-1, 1, 2))
+            mask = np.zeros((height, width), dtype=np.uint8)
+            cv2.fillPoly(mask, [pts], 1)
+            return mask
+        except ImportError:
+            # Fallback without OpenCV
+            mask = np.zeros((height, width), dtype=np.uint8)
+            return mask
+    
+    @classmethod
+    def _bbox_to_mask(cls, x: float, y: float, w: float, h: float, 
+                      img_width: int, img_height: int):
+        """Convert bounding box to binary mask."""
+        import numpy as np
+        mask = np.zeros((img_height, img_width), dtype=np.uint8)
+        x1, y1 = int(max(0, x)), int(max(0, y))
+        x2, y2 = int(min(img_width, x + w)), int(min(img_height, y + h))
+        mask[y1:y2, x1:x2] = 1
+        return mask
+    
+    @classmethod
+    def _mask_to_rle(cls, mask) -> str:
+        """Convert binary mask to RLE string (COCO-style)."""
+        import numpy as np
+        # Flatten in Fortran order (column-major) as per COCO RLE
+        pixels = mask.flatten(order='F')
+        
+        # Find run lengths
+        runs = []
+        prev = 0
+        count = 0
+        
+        for pixel in pixels:
+            if pixel == prev:
+                count += 1
+            else:
+                runs.append(count)
+                count = 1
+                prev = pixel
+        runs.append(count)
+        
+        # If starts with 1, prepend 0
+        if pixels[0] == 1:
+            runs = [0] + runs
+        
+        return " ".join(map(str, runs))
+    
+    @classmethod
+    def import_labels(cls, json_file: str, image: ImageEntry, 
+                      class_names: Optional[List[str]] = None) -> List:
+        """
+        Import SAM 2 labels from a JSON file.
+        
+        Args:
+            json_file: Path to the SAM 2 JSON file
+            image: ImageEntry to get dimensions from
+            class_names: Optional list of class names by index
+            
+        Returns:
+            List of PolygonAnnotation objects
+        """
+        annotations = []
+        
+        if not os.path.exists(json_file):
+            print(f"SAM 2 label file not found: {json_file}")
+            return annotations
+        
+        try:
+            with open(json_file, 'r') as f:
+                data = json.load(f)
+            
+            sam2_anns = data.get("annotations", [])
+            
+            for ann in sam2_anns:
+                segmentation = ann.get("segmentation", {})
+                rle_counts = segmentation.get("counts", "")
+                size = segmentation.get("size", [0, 0])
+                category_id = ann.get("category_id", 0)
+                
+                if not rle_counts or not size[0] or not size[1]:
+                    continue
+                
+                # Decode RLE to mask
+                mask = cls._rle_to_mask(rle_counts, size[0], size[1])
+                
+                # Convert mask to polygon
+                points = cls._mask_to_polygon(mask)
+                
+                if len(points) >= 3:
+                    class_name = class_names[category_id] if class_names and category_id < len(class_names) else "spot"
+                    
+                    poly_ann = PolygonAnnotation(
+                        class_id=category_id,
+                        class_name=class_name,
+                        points=points,
+                    )
+                    annotations.append(poly_ann)
+            
+            return annotations
+            
+        except Exception as e:
+            print(f"SAM 2 import error: {e}")
+            import traceback
+            traceback.print_exc()
+            return []
+    
+    @classmethod
+    def _rle_to_mask(cls, rle_string: str, height: int, width: int):
+        """Decode RLE string to binary mask."""
+        import numpy as np
+        
+        runs = list(map(int, rle_string.split()))
+        
+        # Create empty mask (flattened, column-major)
+        total_pixels = height * width
+        pixels = np.zeros(total_pixels, dtype=np.uint8)
+        
+        # Decode RLE
+        pos = 0
+        value = 0  # Starts with 0 (background)
+        for run_length in runs:
+            pixels[pos:pos + run_length] = value
+            pos += run_length
+            value = 1 - value  # Toggle between 0 and 1
+        
+        # Reshape to mask (Fortran order)
+        mask = pixels.reshape((height, width), order='F')
+        return mask
+    
+    @classmethod
+    def _mask_to_polygon(cls, mask) -> List[Tuple[float, float]]:
+        """Convert binary mask to polygon points using contours."""
+        try:
+            import cv2
+            import numpy as np
+            
+            # Find contours
+            contours, _ = cv2.findContours(
+                mask.astype(np.uint8), 
+                cv2.RETR_EXTERNAL, 
+                cv2.CHAIN_APPROX_SIMPLE
+            )
+            
+            if not contours:
+                return []
+            
+            # Take largest contour
+            largest = max(contours, key=cv2.contourArea)
+            
+            # Simplify and convert to points
+            epsilon = 0.5
+            approx = cv2.approxPolyDP(largest, epsilon, True)
+            
+            points = [(float(p[0][0]), float(p[0][1])) for p in approx]
+            return points
+            
+        except ImportError:
+            print("OpenCV required for SAM 2 import")
+            return []
+    
+    @classmethod
+    def find_label_file(cls, image_path: str, labels_dir: Optional[str] = None) -> Optional[str]:
+        """Find corresponding SAM 2 label file for an image."""
+        image_path = Path(image_path)
+        stem = image_path.stem
+        
+        # Check same directory
+        same_dir_label = image_path.with_suffix('.json')
+        if same_dir_label.exists():
+            return str(same_dir_label)
+        
+        # Check custom labels_dir
+        if labels_dir:
+            custom_label = Path(labels_dir) / (stem + ".json")
+            if custom_label.exists():
+                return str(custom_label)
+        
+        return None
