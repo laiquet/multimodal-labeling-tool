@@ -1,4 +1,4 @@
-# Image Annotator
+# Multimodal Image Labeling Tool
 
 A professional desktop image annotation tool built with PySide6, featuring manual polygon tools, SAM/SAM3 integration, and YOLO auto-labeling for AI-assisted annotation.
 
