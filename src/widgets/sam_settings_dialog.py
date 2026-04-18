@@ -32,7 +32,7 @@ class SamSettingsDialog(QDialog):
         # Checkpoint path
         path_layout = QHBoxLayout()
         self._checkpoint_edit = QLineEdit()
-        self._checkpoint_edit.setPlaceholderText("Path to SAM checkpoint (.pth)")
+        self._checkpoint_edit.setPlaceholderText("Path to SAM checkpoint (.pth / .pt)")
         path_layout.addWidget(self._checkpoint_edit)
         
         browse_btn = QPushButton("Browse...")
@@ -130,7 +130,7 @@ class SamSettingsDialog(QDialog):
     def _browse_checkpoint(self):
         """Browse for checkpoint file."""
         path, _ = QFileDialog.getOpenFileName(
-            self, "Select SAM Checkpoint", "", "Model Files (*.pth)"
+            self, "Select SAM Checkpoint", "", "Model Files (*.pth *.pt)"
         )
         if path:
             self._checkpoint_edit.setText(path)

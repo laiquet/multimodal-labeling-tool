@@ -4,13 +4,16 @@ numpy>=1.24.0
 opencv-python>=4.8.0
 Pillow>=10.0.0
 
-# PyTorch (required for SAM2/SAM3)
+# PyTorch (required for SAM/SAM2/SAM3)
 torch>=2.0.0
 
-# SAM2 (for Smart Polygon Tool - point/box prompts)
+# SAM - Original (for Smart Polygon Tool with .pth checkpoints)
 segment-anything @ git+https://github.com/facebookresearch/segment-anything.git
 
-# Ultralytics (for YOLO and SAM3 text prompts)
+# SAM 2 (for Smart Polygon Tool with .pt checkpoints)
+sam2 @ git+https://github.com/facebookresearch/sam2.git
+
+# Ultralytics (for YOLO, SAM3 text prompts, and SAM2 .pt fallback loader)
 # Note: SAM3 requires ultralytics 8.3.237+
 ultralytics>=8.3.237
 

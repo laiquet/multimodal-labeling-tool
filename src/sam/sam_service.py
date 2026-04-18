@@ -1,5 +1,6 @@
 """
 SAM (Segment Anything Model) service for inference.
+Supports both original SAM (.pth) and SAM 2 (.pt) checkpoints.
 """
 import numpy as np
 from pathlib import Path
@@ -10,34 +11,78 @@ import cv2
 
 try:
     import torch
+    TORCH_AVAILABLE = True
+except ImportError:
+    TORCH_AVAILABLE = False
+    torch = None
+
+# Original SAM (segment-anything)
+SAM_AVAILABLE = False
+try:
     from segment_anything import sam_model_registry, SamPredictor
     SAM_AVAILABLE = True
-except ImportError as e:
-    SAM_AVAILABLE = False
-    torch = None
-    print(f"SAM import failed: {e}")
+except ImportError:
+    pass
 except Exception as e:
-    SAM_AVAILABLE = False
-    torch = None
     print(f"SAM import error: {e}")
+
+# SAM 2 (sam2 / segment-anything-2)
+SAM2_AVAILABLE = False
+try:
+    from sam2.build_sam import build_sam2
+    from sam2.sam2_image_predictor import SAM2ImagePredictor
+    SAM2_AVAILABLE = True
+except ImportError:
+    pass
+except Exception as e:
+    print(f"SAM2 import error: {e}")
+
+# Ultralytics SAM (fallback for .pt when sam2 library is not installed)
+ULTRALYTICS_SAM_AVAILABLE = False
+try:
+    from ultralytics import SAM as UltralyticsSAM
+    ULTRALYTICS_SAM_AVAILABLE = True
+except ImportError:
+    pass
+except Exception as e:
+    print(f"Ultralytics SAM import error: {e}")
+
+if not SAM_AVAILABLE and not SAM2_AVAILABLE and not ULTRALYTICS_SAM_AVAILABLE:
+    print("Neither SAM, SAM2, nor ultralytics SAM is installed. "
+          "Install segment-anything (for .pth), sam2 (for .pt), "
+          "or ultralytics (for .pt via ultralytics).")
+
+# SAM 2 checkpoint -> config mapping
+SAM2_CONFIG_MAP = {
+    "sam2_hiera_tiny": "configs/sam2/sam2_hiera_t.yaml",
+    "sam2_hiera_small": "configs/sam2/sam2_hiera_s.yaml",
+    "sam2_hiera_base_plus": "configs/sam2/sam2_hiera_b+.yaml",
+    "sam2_hiera_large": "configs/sam2/sam2_hiera_l.yaml",
+    "sam2.1_hiera_tiny": "configs/sam2.1/sam2.1_hiera_t.yaml",
+    "sam2.1_hiera_small": "configs/sam2.1/sam2.1_hiera_s.yaml",
+    "sam2.1_hiera_base_plus": "configs/sam2.1/sam2.1_hiera_b+.yaml",
+    "sam2.1_hiera_large": "configs/sam2.1/sam2.1_hiera_l.yaml",
+}
 
 
 @dataclass
 class SamSettings:
     """SAM configuration settings."""
     checkpoint_path: str = ""
-    model_type: str = "vit_h"  # vit_h, vit_l, vit_b
+    model_type: str = "vit_h"  # vit_h, vit_l, vit_b (SAM 1) — ignored for SAM 2
     device: str = "cuda"  # cuda, cpu
     mask_threshold: float = 0.5
     min_area: int = 100
     simplification_epsilon: float = 2.0
     max_vertices: int = 100
     top_k_candidates: int = 3
+    sam2_model_cfg: str = ""  # Optional override for SAM 2 YAML config
 
 
 class SamService:
     """
     Service for SAM model inference with embedding caching.
+    Supports both original SAM (.pth) and SAM 2 (.pt) checkpoints.
     """
     
     def __init__(self, settings: Optional[SamSettings] = None):
@@ -46,19 +91,59 @@ class SamService:
         self._current_image_path = None
         self._embedding_cache: Dict[str, np.ndarray] = {}
         self._cache_max_size = 10  # LRU cache size
+        self._is_sam2 = False  # Track which backend is loaded
+        self._is_ultralytics = False  # Track if using ultralytics SAM
+        self._ultralytics_model = None
+        self._ultralytics_device = "cpu"
+        self._current_image_array = None  # Stored for ultralytics predict
     
     @property
     def is_available(self) -> bool:
-        return SAM_AVAILABLE
+        return SAM_AVAILABLE or SAM2_AVAILABLE or ULTRALYTICS_SAM_AVAILABLE
     
     @property
     def is_loaded(self) -> bool:
-        return self._predictor is not None
+        return self._predictor is not None or self._ultralytics_model is not None
+    
+    def _detect_sam2(self, checkpoint_path: Path) -> bool:
+        """Detect if the checkpoint is a SAM 2 model based on extension and name."""
+        suffix = checkpoint_path.suffix.lower()
+        name = checkpoint_path.stem.lower()
+        # .pt files are SAM 2; .pth files with 'sam2' in name are also SAM 2
+        if suffix == ".pt":
+            return True
+        if "sam2" in name:
+            return True
+        return False
+    
+    def _resolve_sam2_config(self, checkpoint_path: Path) -> Optional[str]:
+        """Resolve the SAM 2 YAML config for a given checkpoint."""
+        # User-provided override
+        if self.settings.sam2_model_cfg:
+            return self.settings.sam2_model_cfg
+        
+        stem = checkpoint_path.stem.lower()
+        # Try exact match first, then partial
+        for key, cfg in SAM2_CONFIG_MAP.items():
+            if key in stem:
+                return cfg
+        
+        # Fallback: guess by size keywords
+        if "tiny" in stem or "_t." in stem or "_t_" in stem:
+            return "configs/sam2.1/sam2.1_hiera_t.yaml"
+        elif "small" in stem or "_s." in stem or "_s_" in stem:
+            return "configs/sam2.1/sam2.1_hiera_s.yaml"
+        elif "base" in stem or "_b" in stem:
+            return "configs/sam2.1/sam2.1_hiera_b+.yaml"
+        elif "large" in stem or "_l." in stem or "_l_" in stem:
+            return "configs/sam2.1/sam2.1_hiera_l.yaml"
+        
+        return None
     
     def load_model(self) -> bool:
         """Load SAM model from checkpoint."""
-        if not SAM_AVAILABLE:
-            print("SAM not available. Install segment-anything and torch.")
+        if not TORCH_AVAILABLE:
+            print("PyTorch not available. Install torch.")
             return False
         
         if not self.settings.checkpoint_path:
@@ -71,18 +156,11 @@ class SamService:
                 print(f"Checkpoint not found: {checkpoint_path}")
                 return False
             
-            # Auto-detect model type from filename if not explicitly set
-            filename = checkpoint_path.name.lower()
-            if "vit_h" in filename:
-                model_type = "vit_h"
-            elif "vit_l" in filename:
-                model_type = "vit_l"
-            elif "vit_b" in filename:
-                model_type = "vit_b"
-            else:
-                model_type = self.settings.model_type
-            
-            self.settings.model_type = model_type
+            # Check if we need to reload (different weights)
+            new_hash = self._compute_weights_hash(checkpoint_path)
+            if self._predictor and new_hash == getattr(self, '_weights_hash', ''):
+                print("Model already loaded with same weights")
+                return True
             
             # Determine device
             device = self.settings.device
@@ -91,17 +169,12 @@ class SamService:
                 device = "cpu"
                 self.settings.device = device
             
-            print(f"Loading SAM model: {model_type} on {device}...")
+            use_sam2 = self._detect_sam2(checkpoint_path)
             
-            # Load model
-            sam = sam_model_registry[model_type](
-                checkpoint=str(checkpoint_path)
-            )
-            sam.to(device=device)
-            
-            self._predictor = SamPredictor(sam)
-            print(f"SAM model loaded successfully on {device}")
-            return True
+            if use_sam2:
+                return self._load_sam2(checkpoint_path, device)
+            else:
+                return self._load_sam1(checkpoint_path, device)
             
         except Exception as e:
             import traceback
@@ -109,11 +182,171 @@ class SamService:
             traceback.print_exc()
             return False
     
+    def _load_sam1(self, checkpoint_path: Path, device: str) -> bool:
+        """Load original SAM model (.pth)."""
+        if not SAM_AVAILABLE:
+            print("segment-anything not installed. Install it for .pth checkpoints.")
+            return False
+        
+        # Auto-detect model type from filename
+        filename = checkpoint_path.name.lower()
+        if "vit_h" in filename:
+            model_type = "vit_h"
+        elif "vit_l" in filename:
+            model_type = "vit_l"
+        elif "vit_b" in filename:
+            model_type = "vit_b"
+        else:
+            model_type = self.settings.model_type
+        
+        self.settings.model_type = model_type
+        
+        print(f"Loading SAM model: {model_type} on {device}...")
+        
+        sam = sam_model_registry[model_type](checkpoint=str(checkpoint_path))
+        sam.to(device=device)
+        
+        self._predictor = SamPredictor(sam)
+        self._is_sam2 = False
+        self._weights_hash = self._compute_weights_hash(checkpoint_path)
+        print(f"SAM model loaded successfully on {device}")
+        return True
+    
+    def _load_sam2(self, checkpoint_path: Path, device: str) -> bool:
+        """Load SAM 2 model (.pt). Tries sam2 library first, then ultralytics fallback."""
+        # Strategy 1: Use sam2 library with config resolution
+        if SAM2_AVAILABLE:
+            model_cfg = self._resolve_sam2_config(checkpoint_path)
+            if model_cfg:
+                try:
+                    print(f"Loading SAM 2 model: {checkpoint_path.name} (config: {model_cfg}) on {device}...")
+                    sam2_model = build_sam2(model_cfg, str(checkpoint_path), device=device)
+                    self._predictor = SAM2ImagePredictor(sam2_model)
+                    self._is_sam2 = True
+                    self._weights_hash = self._compute_weights_hash(checkpoint_path)
+                    print(f"SAM 2 model loaded successfully on {device}")
+                    return True
+                except Exception as e:
+                    print(f"sam2 library load failed: {e}, trying ultralytics fallback...")
+            else:
+                print(f"Could not determine SAM 2 config for: {checkpoint_path.name}, trying ultralytics fallback...")
+        
+        # Strategy 2: Use ultralytics SAM (no config needed)
+        if ULTRALYTICS_SAM_AVAILABLE:
+            return self._load_sam2_ultralytics(checkpoint_path, device)
+        
+        print("Neither sam2 nor ultralytics SAM is available. "
+              "Install ultralytics (pip install ultralytics) or sam2.")
+        return False
+    
+    def _load_sam2_ultralytics(self, checkpoint_path: Path, device: str) -> bool:
+        """Load SAM 2 model via ultralytics (no config file needed).
+        
+        Handles fine-tuned checkpoints with non-standard filenames by detecting
+        the variant from the weights and creating a temporary symlink with a
+        recognized name.
+        """
+        import tempfile
+        
+        print(f"Loading SAM 2 via ultralytics: {checkpoint_path.name} on {device}...")
+        
+        # Check if filename is already recognized by ultralytics
+        recognized_names = [
+            'sam_h.pt', 'sam_l.pt', 'sam_b.pt', 'mobile_sam.pt',
+            'sam2_t.pt', 'sam2_s.pt', 'sam2_b.pt', 'sam2_l.pt',
+            'sam2.1_t.pt', 'sam2.1_s.pt', 'sam2.1_b.pt', 'sam2.1_l.pt',
+        ]
+        
+        if checkpoint_path.name in recognized_names:
+            # Direct load
+            return self._try_ultralytics_load(checkpoint_path, device)
+        
+        # Filename not recognized — detect variant and use symlink
+        variant_name = self._detect_sam2_variant_from_weights(checkpoint_path)
+        print(f"Detected SAM 2 variant: {variant_name}")
+        
+        # Create temporary symlink with the recognized name
+        tmp_dir = Path(tempfile.mkdtemp(prefix="sam2_"))
+        symlink_path = tmp_dir / variant_name
+        
+        try:
+            symlink_path.symlink_to(checkpoint_path.resolve())
+            return self._try_ultralytics_load(symlink_path, device)
+        finally:
+            # Clean up symlink and temp dir
+            try:
+                symlink_path.unlink(missing_ok=True)
+                tmp_dir.rmdir()
+            except Exception:
+                pass
+    
+    def _try_ultralytics_load(self, model_path: Path, device: str) -> bool:
+        """Try to load a SAM model via ultralytics from the given path."""
+        model = UltralyticsSAM(str(model_path))
+        
+        # Store the ultralytics model
+        self._ultralytics_model = model
+        self._ultralytics_device = device
+        self._predictor = None  # ultralytics model handles prediction directly
+        self._is_sam2 = True
+        self._is_ultralytics = True
+        self._weights_hash = self._compute_weights_hash(Path(self.settings.checkpoint_path))
+        print(f"SAM 2 model loaded via ultralytics on {device}")
+        return True
+    
+    def _detect_sam2_variant_from_weights(self, checkpoint_path: Path) -> str:
+        """Detect SAM 2 variant by inspecting checkpoint parameter count."""
+        try:
+            ckpt = torch.load(str(checkpoint_path), map_location="cpu", weights_only=False)
+            
+            # Navigate to the state dict
+            state_dict = ckpt
+            if isinstance(ckpt, dict):
+                # Ultralytics saves as {"model": state_dict, ...}
+                for key in ("model", "state_dict", "net"):
+                    if key in ckpt and isinstance(ckpt[key], dict):
+                        state_dict = ckpt[key]
+                        break
+                    elif key in ckpt and hasattr(ckpt[key], 'state_dict'):
+                        state_dict = ckpt[key].state_dict()
+                        break
+            
+            if hasattr(state_dict, 'state_dict'):
+                state_dict = state_dict.state_dict()
+            
+            # Count parameters
+            total_params = 0
+            if isinstance(state_dict, dict):
+                for v in state_dict.values():
+                    if hasattr(v, 'numel'):
+                        total_params += v.numel()
+            
+            print(f"Checkpoint has ~{total_params / 1e6:.1f}M parameters")
+            
+            # Map parameter count to variant (approximate ranges)
+            # SAM 2.1: tiny ~39M, small ~46M, base+ ~81M, large ~224M
+            if total_params < 42_000_000:
+                return "sam2.1_t.pt"
+            elif total_params < 60_000_000:
+                return "sam2.1_s.pt"
+            elif total_params < 150_000_000:
+                return "sam2.1_b.pt"
+            else:
+                return "sam2.1_l.pt"
+                
+        except Exception as e:
+            print(f"Could not detect variant from weights ({e}), defaulting to sam2.1_l.pt")
+            return "sam2.1_l.pt"
+    
     def unload_model(self):
         """Unload model to free memory."""
         self._predictor = None
+        self._ultralytics_model = None
+        self._is_sam2 = False
+        self._is_ultralytics = False
+        self._current_image_array = None
         self._embedding_cache.clear()
-        if SAM_AVAILABLE and torch is not None:
+        if TORCH_AVAILABLE and torch is not None:
             torch.cuda.empty_cache()
     
     def set_image(self, image_path: str, image_array: Optional[np.ndarray] = None) -> bool:
@@ -124,7 +357,45 @@ class SamService:
         if not self.is_loaded:
             return False
         
-        # Check cache
+        # Ultralytics SAM: just store the image, prediction is done all-in-one
+        if self._is_ultralytics:
+            try:
+                if image_path == self._current_image_path:
+                    return True
+                
+                if image_array is None:
+                    image_array = cv2.imread(image_path)
+                    if image_array is None:
+                        return False
+                    image_array = cv2.cvtColor(image_array, cv2.COLOR_BGR2RGB)
+                
+                self._current_image_array = image_array
+                self._current_image_path = image_path
+                return True
+            except Exception as e:
+                print(f"Failed to set image (ultralytics SAM): {e}")
+                return False
+        
+        # SAM 2 (sam2 library) manages its own internal state; skip our embedding cache
+        if self._is_sam2:
+            try:
+                if image_path == self._current_image_path:
+                    return True  # Already set
+                
+                if image_array is None:
+                    image_array = cv2.imread(image_path)
+                    if image_array is None:
+                        return False
+                    image_array = cv2.cvtColor(image_array, cv2.COLOR_BGR2RGB)
+                
+                self._predictor.set_image(image_array)
+                self._current_image_path = image_path
+                return True
+            except Exception as e:
+                print(f"Failed to set image (SAM 2): {e}")
+                return False
+        
+        # Original SAM path with embedding caching
         cache_key = self._get_cache_key(image_path)
         if cache_key in self._embedding_cache:
             # Use cached embedding
@@ -166,6 +437,11 @@ class SamService:
             return []
         
         try:
+            # Ultralytics SAM path: use model.predict() directly
+            if self._is_ultralytics:
+                return self._predict_ultralytics(positive_points, negative_points, box)
+            
+            # Standard SAM / SAM 2 predictor path
             # Prepare inputs
             point_coords = []
             point_labels = []
@@ -210,6 +486,66 @@ class SamService:
             print(f"SAM prediction failed: {e}")
             return []
     
+    def _predict_ultralytics(self,
+                             positive_points: List[Tuple[float, float]],
+                             negative_points: List[Tuple[float, float]] = None,
+                             box: Optional[Tuple[float, float, float, float]] = None
+                             ) -> List[Tuple[np.ndarray, float]]:
+        """Run prediction via ultralytics SAM model."""
+        if self._current_image_path is None or self._current_image_array is None:
+            print("No image set for ultralytics SAM prediction")
+            return []
+        
+        # Build prompts for ultralytics
+        # Positive points
+        points = [[x, y] for x, y in positive_points]
+        labels = [1] * len(positive_points)
+        
+        if negative_points:
+            points.extend([[x, y] for x, y in negative_points])
+            labels.extend([0] * len(negative_points))
+        
+        # Build bboxes if provided
+        bboxes = None
+        if box:
+            x, y, w, h = box
+            bboxes = [[x, y, x + w, y + h]]
+        
+        # Run prediction
+        results = self._ultralytics_model.predict(
+            self._current_image_path,
+            points=points if points else None,
+            labels=labels if labels else None,
+            bboxes=bboxes,
+            verbose=False,
+            device=self._ultralytics_device,
+        )
+        
+        if not results or len(results) == 0:
+            return []
+        
+        result = results[0]
+        
+        # Extract masks and scores
+        output = []
+        if hasattr(result, 'masks') and result.masks is not None:
+            masks_data = result.masks.data.cpu().numpy()
+            
+            # Get confidence scores if available
+            if hasattr(result, 'boxes') and result.boxes is not None and hasattr(result.boxes, 'conf'):
+                confs = result.boxes.conf.cpu().numpy()
+            else:
+                confs = np.ones(masks_data.shape[0])
+            
+            # Sort by confidence
+            sorted_indices = np.argsort(confs)[::-1]
+            for i in sorted_indices[:self.settings.top_k_candidates]:
+                mask = masks_data[i]
+                score = float(confs[i])
+                output.append((mask, score))
+        
+        return output
+    
     def mask_to_polygons(self, mask: np.ndarray) -> List[List[Tuple[float, float]]]:
         """
         Convert binary mask to polygon(s).
@@ -247,6 +583,16 @@ class SamService:
         
         return polygons
     
+    def _compute_weights_hash(self, path: Path) -> str:
+        """Compute hash of weights file for cache invalidation."""
+        try:
+            # Use file size and mtime for faster hashing
+            stat = path.stat()
+            key_str = f"{path}:{stat.st_size}:{stat.st_mtime}"
+            return hashlib.md5(key_str.encode()).hexdigest()[:16]
+        except:
+            return ""
+    
     def _get_cache_key(self, image_path: str) -> str:
         """Generate cache key from image path and model."""
         # Include file modification time for invalidation
@@ -273,13 +619,14 @@ class SamService:
     
     def get_device_info(self) -> str:
         """Get current device info string."""
-        if not SAM_AVAILABLE:
+        if not (SAM_AVAILABLE or SAM2_AVAILABLE or ULTRALYTICS_SAM_AVAILABLE):
             return "SAM not installed"
         if not self.is_loaded:
             return "Model not loaded"
         
+        prefix = "SAM 2" if self._is_sam2 else "SAM"
         device = self.settings.device
-        if device == "cuda" and torch.cuda.is_available():
+        if device == "cuda" and torch is not None and torch.cuda.is_available():
             name = torch.cuda.get_device_name(0)
-            return f"GPU: {name}"
-        return "CPU"
+            return f"{prefix} on GPU: {name}"
+        return f"{prefix} on CPU"

@@ -18,7 +18,7 @@ A professional desktop image annotation tool built with PySide6, featuring manua
 
 ### SAM2 Integration (Point/Box Prompts)
 - Automatic SAM model type detection (vit_h, vit_l, vit_b)
-- Positive/negative click prompts
+- Positive/negative click prompts`
 - Box prompt support (Shift+drag)
 - Multiple mask candidate selection
 - Auto-accept on tool switch or image change

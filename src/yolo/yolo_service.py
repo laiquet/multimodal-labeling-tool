@@ -176,6 +176,7 @@ class YoloService:
                 device=self.settings.device if self.settings.device != "cuda" else 0,
                 half=self.settings.half_precision,
                 verbose=False,
+                retina_masks=True
             )
             
             if not results:

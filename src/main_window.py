@@ -1399,7 +1399,7 @@ class MainWindow(QMainWindow):
     def _load_sam_model(self):
         """Load SAM model checkpoint."""
         path, _ = QFileDialog.getOpenFileName(
-            self, "Select SAM Checkpoint", "", "Model Files (*.pth)"
+            self, "Select SAM Checkpoint", "", "Model Files (*.pth *.pt)"
         )
         if path:
             self._sam_settings.checkpoint_path = path
@@ -1767,19 +1767,47 @@ class MainWindow(QMainWindow):
         self._update_status(f"YOLO: {len(yolo_result.predictions)} predictions added as proposals")
     
     def _map_yolo_class(self, model_class_id: int, model_class_name: str):
-        """Map YOLO model class to project class."""
-        # Try to find matching project class by name
-        if self._project:
-            for cls in self._project.classes:
-                if cls.name.lower() == model_class_name.lower():
-                    return (cls.id, cls.name, cls.color)
+        """Map YOLO model class to project class.
         
-        # Fall back to first class or create placeholder
-        if self._project and self._project.classes:
-            cls = self._project.classes[0]
-            return (cls.id, cls.name, cls.color)
+        If a matching class (by name) exists in the project, use it.
+        Otherwise, auto-create a new class using the model's numerical
+        class ID as the label name so the user can update it later.
+        """
+        if not self._project:
+            return (model_class_id, model_class_name, "#FF6B6B")
         
-        return (model_class_id, model_class_name, "#FF6B6B")
+        # Try to find matching project class by name (case-insensitive)
+        for cls in self._project.classes:
+            if cls.name.lower() == model_class_name.lower():
+                return (cls.id, cls.name, cls.color)
+        
+        # Try to find matching project class by numeric label (e.g. "0", "1")
+        label_str = str(model_class_id)
+        for cls in self._project.classes:
+            if cls.name == label_str:
+                return (cls.id, cls.name, cls.color)
+        
+        # No match found — auto-create a new class with the numeric ID as label
+        # Find a free class ID in the project
+        existing_ids = {c.id for c in self._project.classes}
+        new_id = model_class_id
+        while new_id in existing_ids:
+            new_id = max(existing_ids) + 1 if existing_ids else 0
+        
+        new_class = ClassDefinition(new_id, label_str)
+        self._project.classes.append(new_class)
+        
+        # Sort classes by ID for consistency
+        self._project.classes.sort(key=lambda c: c.id)
+        
+        # Update UI panels
+        self._class_panel.set_classes(self._project.classes)
+        self._properties_panel.set_classes(self._project.classes)
+        
+        print(f"[YOLO] Auto-created class: id={new_id}, name='{label_str}' "
+              f"(model class: {model_class_id} '{model_class_name}')")
+        
+        return (new_id, label_str, new_class.color)
     
     def _on_yolo_settings_changed(self, settings):
         """Handle YOLO settings change from panel."""
