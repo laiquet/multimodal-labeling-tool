@@ -1221,8 +1221,14 @@ class MainWindow(QMainWindow):
             if not label_file:
                 return
         
-        # Get class names from project
-        class_names = [c.name for c in sorted(self._project.classes, key=lambda x: x.id)]
+        # Try to find a labelmap.txt / classes.txt near the label file
+        labelmap_names = YOLOExporter.find_labelmap(label_file)
+        
+        # Use labelmap names if found, otherwise fall back to project class names
+        if labelmap_names:
+            class_names = labelmap_names
+        else:
+            class_names = [c.name for c in sorted(self._project.classes, key=lambda x: x.id)]
         
         # Import labels (now returns tuple)
         annotations, discovered_class_ids = YOLOExporter.import_labels(label_file, image, class_names)
@@ -1235,7 +1241,12 @@ class MainWindow(QMainWindow):
         classes_created = 0
         for cid in sorted(discovered_class_ids):
             if not self._project.get_class_by_id(cid):
-                cls = ClassDefinition(cid, f"class_{cid}")
+                # Use labelmap name if available, otherwise numeric ID
+                if labelmap_names and cid < len(labelmap_names):
+                    name = labelmap_names[cid]
+                else:
+                    name = str(cid)
+                cls = ClassDefinition(cid, name)
                 self._project.classes.append(cls)
                 classes_created += 1
         
@@ -1266,6 +1277,8 @@ class MainWindow(QMainWindow):
         msg = f"Imported {len(annotations)} annotations"
         if classes_created > 0:
             msg += f" ({classes_created} new class(es) created)"
+        if labelmap_names:
+            msg += f"\nUsing label map with {len(labelmap_names)} class(es)"
         QMessageBox.information(self, "Import", msg)
     
     def _import_yolo_obb_labels(self):
@@ -1298,8 +1311,14 @@ class MainWindow(QMainWindow):
             if not label_file:
                 return
         
-        # Get class names from project
-        class_names = [c.name for c in sorted(self._project.classes, key=lambda x: x.id)]
+        # Try to find a labelmap.txt / classes.txt near the label file
+        labelmap_names = YOLOExporter.find_labelmap(label_file)
+        
+        # Use labelmap names if found, otherwise fall back to project class names
+        if labelmap_names:
+            class_names = labelmap_names
+        else:
+            class_names = [c.name for c in sorted(self._project.classes, key=lambda x: x.id)]
         
         # Import labels (now returns tuple)
         annotations, discovered_class_ids = YOLOExporter.import_obb_labels(label_file, image, class_names)
@@ -1312,7 +1331,12 @@ class MainWindow(QMainWindow):
         classes_created = 0
         for cid in sorted(discovered_class_ids):
             if not self._project.get_class_by_id(cid):
-                cls = ClassDefinition(cid, f"class_{cid}")
+                # Use labelmap name if available, otherwise numeric ID
+                if labelmap_names and cid < len(labelmap_names):
+                    name = labelmap_names[cid]
+                else:
+                    name = str(cid)
+                cls = ClassDefinition(cid, name)
                 self._project.classes.append(cls)
                 classes_created += 1
         
@@ -1338,6 +1362,8 @@ class MainWindow(QMainWindow):
         msg = f"Imported {len(annotations)} OBB annotations"
         if classes_created > 0:
             msg += f" ({classes_created} new class(es) created)"
+        if labelmap_names:
+            msg += f"\nUsing label map with {len(labelmap_names)} class(es)"
         QMessageBox.information(self, "Import", msg)
     
     def _import_sam2_labels(self):

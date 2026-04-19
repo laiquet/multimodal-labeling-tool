@@ -432,6 +432,55 @@ class YOLOExporter:
                 return str(custom_label)
         
         return None
+    
+    @classmethod
+    def find_labelmap(cls, label_file_path: str) -> Optional[List[str]]:
+        """
+        Find and parse a labelmap.txt file near the given label file.
+        
+        The labelmap.txt contains one class name per line, where line
+        number (0-indexed) corresponds to the class ID used in YOLO labels.
+        
+        Example labelmap.txt:
+            spot
+            crack
+            stain
+        
+        Searches in these locations:
+        1. Same directory as the label file
+        2. Parent directory of the label file
+        3. Grandparent directory (e.g. dataset root)
+        4. Sibling 'labels' directory's parent
+        
+        Returns:
+            List of class name strings (index = class ID), or None if not found.
+        """
+        label_path = Path(label_file_path)
+        
+        # Directories to search (in priority order)
+        search_dirs = [
+            label_path.parent,                    # Same dir as label file
+            label_path.parent.parent,             # Parent dir (e.g. dataset root)
+            label_path.parent.parent.parent,      # Grandparent (e.g. if labels/train/)
+        ]
+        
+        # Also check for common names
+        filenames = ["labelmap.txt", "classes.txt", "labels.txt"]
+        
+        for search_dir in search_dirs:
+            for fname in filenames:
+                candidate = search_dir / fname
+                if candidate.exists():
+                    try:
+                        with open(candidate, 'r', encoding='utf-8-sig') as f:
+                            names = [line.strip() for line in f if line.strip()]
+                        if names:
+                            print(f"[YOLO Import] Found label map: {candidate} ({len(names)} classes)")
+                            return names
+                    except Exception as e:
+                        print(f"[YOLO Import] Error reading {candidate}: {e}")
+        
+        return None
 
 
 class COCOExporter:
