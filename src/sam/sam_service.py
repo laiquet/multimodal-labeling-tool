@@ -8,6 +8,8 @@ from typing import List, Tuple, Optional, Dict
 from dataclasses import dataclass
 import hashlib
 import cv2
+import shutil
+import threading
 
 try:
     import torch
@@ -82,9 +84,10 @@ class SamSettings:
 class SamService:
     """
     Service for SAM model inference with embedding caching.
-    Supports both original SAM (.pth) and SAM 2 (.pt) checkpoints.
+    Supports original SAM (.pth), SAM 2 (.pt) and interactive SAM 3 (sam3*.pt) checkpoints.
+    All of them take point and box prompts.
     """
-    
+
     def __init__(self, settings: Optional[SamSettings] = None):
         self.settings = settings or SamSettings()
         self._predictor = None
@@ -92,10 +95,14 @@ class SamService:
         self._embedding_cache: Dict[str, np.ndarray] = {}
         self._cache_max_size = 10  # LRU cache size
         self._is_sam2 = False  # Track which backend is loaded
+        self._is_sam3 = False
         self._is_ultralytics = False  # Track if using ultralytics SAM
         self._ultralytics_model = None
+        self._ultralytics_predictor = None  # Keeps image features between prompts
         self._ultralytics_device = "cpu"
-        self._current_image_array = None  # Stored for ultralytics predict
+        self._current_image_array = None
+        # Inference workers run on a thread pool; the predictors hold per-image state
+        self._lock = threading.Lock()
     
     @property
     def is_available(self) -> bool:
@@ -105,6 +112,11 @@ class SamService:
     def is_loaded(self) -> bool:
         return self._predictor is not None or self._ultralytics_model is not None
     
+    @staticmethod
+    def _detect_sam3(checkpoint_path: Path) -> bool:
+        """SAM 3 checkpoints are recognized by 'sam3' in the filename (as ultralytics does)."""
+        return "sam3" in checkpoint_path.stem.lower()
+
     def _detect_sam2(self, checkpoint_path: Path) -> bool:
         """Detect if the checkpoint is a SAM 2 model based on extension and name."""
         suffix = checkpoint_path.suffix.lower()
@@ -169,8 +181,11 @@ class SamService:
                 device = "cpu"
                 self.settings.device = device
             
+            if self._detect_sam3(checkpoint_path):
+                return self._load_sam3(checkpoint_path, device)
+
             use_sam2 = self._detect_sam2(checkpoint_path)
-            
+
             if use_sam2:
                 return self._load_sam2(checkpoint_path, device)
             else:
@@ -239,6 +254,14 @@ class SamService:
               "Install ultralytics (pip install ultralytics) or sam2.")
         return False
     
+    def _load_sam3(self, checkpoint_path: Path, device: str) -> bool:
+        """Load SAM 3 as an interactive (point/box prompted) model via ultralytics."""
+        if not ULTRALYTICS_SAM_AVAILABLE:
+            print("ultralytics is required for SAM 3 point/box prompts.")
+            return False
+        print(f"Loading SAM 3 interactive model: {checkpoint_path.name} on {device}...")
+        return self._try_ultralytics_load(checkpoint_path, device)
+
     def _load_sam2_ultralytics(self, checkpoint_path: Path, device: str) -> bool:
         """Load SAM 2 model via ultralytics (no config file needed).
         
@@ -270,7 +293,12 @@ class SamService:
         symlink_path = tmp_dir / variant_name
         
         try:
-            symlink_path.symlink_to(checkpoint_path.resolve())
+            try:
+                symlink_path.symlink_to(checkpoint_path.resolve())
+            except OSError as e:
+                print(f"Symlink failed, copying checkpoint instead: {e}")
+                shutil.copy2(checkpoint_path.resolve(), symlink_path)
+            
             return self._try_ultralytics_load(symlink_path, device)
         finally:
             # Clean up symlink and temp dir
@@ -280,18 +308,69 @@ class SamService:
             except Exception:
                 pass
     
+    #def _try_ultralytics_load(self, model_path: Path, device: str) -> bool:
+    #    """Try to load a SAM model via ultralytics from the given path."""
+    #    model = UltralyticsSAM(str(model_path))
+        
+    #    # Store the ultralytics model
+    #    self._ultralytics_model = model
+    #    self._ultralytics_device = device
+    #    self._predictor = None  # ultralytics model handles prediction directly
+    #    self._is_sam2 = True
+    #    self._is_ultralytics = True
+    #    self._weights_hash = self._compute_weights_hash(Path(self.settings.checkpoint_path))
+    #    print(f"SAM 2 model loaded via ultralytics on {device}")
+    #    return True
+
     def _try_ultralytics_load(self, model_path: Path, device: str) -> bool:
         """Try to load a SAM model via ultralytics from the given path."""
-        model = UltralyticsSAM(str(model_path))
-        
+        import torch
+        import ultralytics.utils.patches as ultralytics_patches
+
+        original_torch_load = ultralytics_patches.torch_load
+
+        def torch_load_cpu_safe(*args, **kwargs):
+            if str(device) == "cpu" or not torch.cuda.is_available():
+                kwargs.setdefault("map_location", torch.device("cpu"))
+            return torch.load(*args, **kwargs)
+
+        try:
+            if str(device) == "cpu" or not torch.cuda.is_available():
+                ultralytics_patches.torch_load = torch_load_cpu_safe
+
+            model = UltralyticsSAM(str(model_path))
+
+        finally:
+            ultralytics_patches.torch_load = original_torch_load
+
+        # Build the predictor once and keep it, so the image is encoded once
+        # and every new click/box only runs the lightweight mask decoder.
+        # conf=0 keeps all multimask candidates; we rank them ourselves.
+        predictor_cls = model._smart_load("predictor")
+        predictor = predictor_cls(
+            overrides=dict(
+                conf=0.0,
+                imgsz=1008 if model.is_sam3 else 1024,  # SAM 3 uses stride 14
+                device="cpu" if str(device) == "cpu" else 0,
+                save=False,
+                verbose=False,
+            ),
+            _callbacks=model.callbacks,
+        )
+        predictor.setup_model(model=model.model, verbose=False)
+
         # Store the ultralytics model
         self._ultralytics_model = model
+        self._ultralytics_predictor = predictor
         self._ultralytics_device = device
-        self._predictor = None  # ultralytics model handles prediction directly
-        self._is_sam2 = True
+        self._predictor = None  # ultralytics predictor handles prediction directly
+        self._is_sam3 = model.is_sam3
+        self._is_sam2 = not model.is_sam3
         self._is_ultralytics = True
+        self._current_image_path = None
         self._weights_hash = self._compute_weights_hash(Path(self.settings.checkpoint_path))
-        print(f"SAM 2 model loaded via ultralytics on {device}")
+
+        print(f"{'SAM 3' if self._is_sam3 else 'SAM 2'} model loaded via ultralytics on {device}")
         return True
     
     def _detect_sam2_variant_from_weights(self, checkpoint_path: Path) -> str:
@@ -342,8 +421,11 @@ class SamService:
         """Unload model to free memory."""
         self._predictor = None
         self._ultralytics_model = None
+        self._ultralytics_predictor = None
         self._is_sam2 = False
+        self._is_sam3 = False
         self._is_ultralytics = False
+        self._current_image_path = None
         self._current_image_array = None
         self._embedding_cache.clear()
         if TORCH_AVAILABLE and torch is not None:
@@ -354,22 +436,27 @@ class SamService:
         Set the current image for prediction.
         Computes and caches the image embedding.
         """
+        with self._lock:
+            return self._set_image(image_path, image_array)
+
+    def _set_image(self, image_path: str, image_array: Optional[np.ndarray] = None) -> bool:
         if not self.is_loaded:
             return False
-        
-        # Ultralytics SAM: just store the image, prediction is done all-in-one
+
+        # Ultralytics SAM: encode once, the predictor keeps the features
         if self._is_ultralytics:
             try:
                 if image_path == self._current_image_path:
                     return True
-                
+
                 if image_array is None:
-                    image_array = cv2.imread(image_path)
-                    if image_array is None:
+                    bgr = cv2.imread(image_path)
+                    if bgr is None:
                         return False
-                    image_array = cv2.cvtColor(image_array, cv2.COLOR_BGR2RGB)
-                
-                self._current_image_array = image_array
+                else:
+                    bgr = cv2.cvtColor(image_array, cv2.COLOR_RGB2BGR)  # ultralytics expects BGR
+
+                self._ultralytics_predictor.set_image(bgr)
                 self._current_image_path = image_path
                 return True
             except Exception as e:
@@ -431,8 +518,17 @@ class SamService:
                 ) -> List[Tuple[np.ndarray, float]]:
         """
         Run SAM prediction with given prompts.
+        All points and the box describe one object.
         Returns list of (mask, score) tuples.
         """
+        with self._lock:
+            return self._predict(positive_points, negative_points, box)
+
+    def _predict(self,
+                 positive_points: List[Tuple[float, float]],
+                 negative_points: List[Tuple[float, float]] = None,
+                 box: Optional[Tuple[float, float, float, float]] = None
+                 ) -> List[Tuple[np.ndarray, float]]:
         if not self.is_loaded:
             return []
         
@@ -491,52 +587,46 @@ class SamService:
                              negative_points: List[Tuple[float, float]] = None,
                              box: Optional[Tuple[float, float, float, float]] = None
                              ) -> List[Tuple[np.ndarray, float]]:
-        """Run prediction via ultralytics SAM model."""
-        if self._current_image_path is None or self._current_image_array is None:
+        """Run prediction via the ultralytics SAM 2 / SAM 3 predictor."""
+        if self._current_image_path is None:
             print("No image set for ultralytics SAM prediction")
             return []
-        
-        # Build prompts for ultralytics
-        # Positive points
+
         points = [[x, y] for x, y in positive_points]
         labels = [1] * len(positive_points)
-        
+
         if negative_points:
             points.extend([[x, y] for x, y in negative_points])
             labels.extend([0] * len(negative_points))
-        
-        # Build bboxes if provided
-        bboxes = None
+
+        # Shapes (1, N, 2) / (1, N) make ultralytics treat all points as one
+        # object. A flat (N, 2) list would be read as N separate objects.
+        prompts = {}
+        if points:
+            prompts["points"] = [points]
+            prompts["labels"] = [labels]
         if box:
             x, y, w, h = box
-            bboxes = [[x, y, x + w, y + h]]
-        
-        # Run prediction
-        results = self._ultralytics_model.predict(
-            self._current_image_path,
-            points=points if points else None,
-            labels=labels if labels else None,
-            bboxes=bboxes,
-            verbose=False,
-            device=self._ultralytics_device,
-        )
-        
+            prompts["bboxes"] = [[x, y, x + w, y + h]]
+
+        results = self._ultralytics_predictor(multimask_output=True, **prompts)
+
         if not results or len(results) == 0:
             return []
-        
+
         result = results[0]
-        
+
         # Extract masks and scores
         output = []
         if hasattr(result, 'masks') and result.masks is not None:
-            masks_data = result.masks.data.cpu().numpy()
-            
+            masks_data = result.masks.data.cpu().numpy().astype(np.float32)
+
             # Get confidence scores if available
             if hasattr(result, 'boxes') and result.boxes is not None and hasattr(result.boxes, 'conf'):
                 confs = result.boxes.conf.cpu().numpy()
             else:
                 confs = np.ones(masks_data.shape[0])
-            
+
             # Sort by confidence
             sorted_indices = np.argsort(confs)[::-1]
             for i in sorted_indices[:self.settings.top_k_candidates]:
@@ -616,6 +706,13 @@ class SamService:
     def clear_cache(self):
         """Clear embedding cache."""
         self._embedding_cache.clear()
+
+    def invalidate_image(self, image_path: str):
+        """Forget a cached image whose file contents changed (e.g. rotated)."""
+        if self._current_image_path == image_path:
+            self._current_image_path = None
+            self._current_image_array = None
+        self._embedding_cache.clear()
     
     def get_device_info(self) -> str:
         """Get current device info string."""
@@ -624,7 +721,7 @@ class SamService:
         if not self.is_loaded:
             return "Model not loaded"
         
-        prefix = "SAM 2" if self._is_sam2 else "SAM"
+        prefix = "SAM 3" if self._is_sam3 else "SAM 2" if self._is_sam2 else "SAM"
         device = self.settings.device
         if device == "cuda" and torch is not None and torch.cuda.is_available():
             name = torch.cuda.get_device_name(0)

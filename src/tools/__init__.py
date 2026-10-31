@@ -5,3 +5,4 @@ from .polygon_tool import PolygonTool
 from .smart_polygon_tool import SmartPolygonTool
 from .bbox_tool import BBoxTool
 from .obb_tool import OBBTool
+from .align_tool import AlignTool

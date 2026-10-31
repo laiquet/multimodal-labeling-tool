@@ -14,8 +14,10 @@ class ToolType(Enum):
     PAN = auto()
     POLYGON = auto()
     SMART_POLYGON = auto()
+    SAM3_INTERACTIVE = auto()
     BBOX = auto()
     OBB = auto()
+    ALIGN = auto()
 
 
 class BaseTool(QObject):

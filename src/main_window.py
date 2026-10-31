@@ -4,10 +4,10 @@ Main window for the Image Annotator application.
 from PySide6.QtWidgets import (
     QMainWindow, QToolBar, QDockWidget, QStatusBar, QFileDialog,
     QMessageBox, QApplication, QLabel, QWidget, QVBoxLayout, QMenu, QMenuBar,
-    QInputDialog
+    QInputDialog, QProgressDialog
 )
 from PySide6.QtCore import Qt, Signal, Slot, QTimer, QSettings
-from PySide6.QtGui import QAction, QKeySequence, QIcon, QUndoStack, QCloseEvent
+from PySide6.QtGui import QAction, QKeySequence, QIcon, QUndoStack, QCloseEvent, QPixmapCache
 
 from pathlib import Path
 from typing import Optional
@@ -15,14 +15,23 @@ from typing import Optional
 from .canvas import CanvasView, CanvasScene
 from .tools import (
     BaseTool, ToolType, SelectTool, PanTool, 
-    PolygonTool, SmartPolygonTool, BBoxTool, OBBTool
+    PolygonTool, SmartPolygonTool, BBoxTool, OBBTool, AlignTool
 )
 from .widgets import ClassPanel, AnnotationPanel, PropertiesPanel
 from .widgets.sam_settings_dialog import SamSettingsDialog
 from .widgets.yolo_panel import YoloPanel
 from .widgets.data_generator_dialog import DataGeneratorDialog
+from .widgets.straighten_dialog import StraightenDialog
+from .widgets.split_dialog import SplitDialog
 from .models import Project, ImageEntry, PolygonAnnotation, BBoxAnnotation, OBBAnnotation, LabelStatus, AnnotationSource, ClassDefinition
 from .io import ProjectIO, YOLOExporter, COCOExporter, SAM2Exporter
+from .io.dataset_split import (
+    SplitSettings, DEFAULT_RATIOS, export_split, existing_dataset_dirs, ExportCancelled,
+)
+from .io.image_transform import (
+    RotationMode, rotation_geometry, rotate_pixels, read_image, encode_image,
+    backup_original, angle_to_nearest_axis, transform_annotations,
+)
 from .sam import SamService, SamInferenceManager, SamSettings
 from .sam import Sam3TextService, Sam3TextSettings, Sam3TextInferenceManager
 from .yolo import YoloService, YoloSettings, YoloInferenceManager
@@ -31,6 +40,7 @@ from .commands import (
     CreateOBBCommand, DeleteOBBCommand,
     AcceptProposalCommand, RejectProposalCommand,
     AcceptAllProposalsCommand, RejectAllProposalsCommand,
+    RotateImageCommand,
 )
 
 
@@ -68,7 +78,11 @@ class MainWindow(QMainWindow):
         self._sam3_text_service = Sam3TextService(self._sam3_text_settings)
         self._sam3_text_manager: Optional[Sam3TextInferenceManager] = None
         self._sam3_text_dialog = None  # Keep dialog reference for result handling
-        
+
+        # SAM3 point/box service: interactive SAM3 model, loaded when its tool is first used
+        self._sam3_interactive_service: Optional[SamService] = None
+        self._sam3_interactive_manager: Optional[SamInferenceManager] = None
+
         # Autosave timer
         self._autosave_timer = QTimer(self)
         self._autosave_timer.timeout.connect(self._autosave)
@@ -104,8 +118,12 @@ class MainWindow(QMainWindow):
             ToolType.PAN: PanTool(self),
             ToolType.POLYGON: PolygonTool(self),
             ToolType.SMART_POLYGON: SmartPolygonTool(self),
+            ToolType.SAM3_INTERACTIVE: SmartPolygonTool(
+                self, tool_type=ToolType.SAM3_INTERACTIVE, label="SAM3"
+            ),
             ToolType.BBOX: BBoxTool(self),
             ToolType.OBB: OBBTool(self),
+            ToolType.ALIGN: AlignTool(self),
         }
         
         for tool in self._tools.values():
@@ -117,8 +135,11 @@ class MainWindow(QMainWindow):
         self._tools[ToolType.POLYGON].polygon_created.connect(self._on_polygon_created)
         self._tools[ToolType.SMART_POLYGON].polygon_created.connect(self._on_polygon_created)
         self._tools[ToolType.SMART_POLYGON].inference_requested.connect(self._on_sam_requested)
+        self._tools[ToolType.SAM3_INTERACTIVE].polygon_created.connect(self._on_polygon_created)
+        self._tools[ToolType.SAM3_INTERACTIVE].inference_requested.connect(self._on_sam3_interactive_requested)
         self._tools[ToolType.BBOX].bbox_created.connect(self._on_bbox_created)
         self._tools[ToolType.OBB].obb_created.connect(self._on_obb_created)
+        self._tools[ToolType.ALIGN].line_drawn.connect(self._on_align_line_drawn)
     
     def _setup_menus(self):
         """Setup menu bar."""
@@ -219,6 +240,36 @@ class MainWindow(QMainWindow):
         zoom_out_action.setShortcut("-")
         zoom_out_action.triggered.connect(self._canvas.zoom_out)
         
+        # Image menu (rotation / straightening)
+        image_menu = menubar.addMenu("&Image")
+        
+        self._rotate_left_action = image_menu.addAction("Rotate Left 90°")
+        self._rotate_left_action.setShortcut("Ctrl+L")
+        self._rotate_left_action.triggered.connect(lambda: self._rotate_current_image(-90))
+        
+        self._rotate_right_action = image_menu.addAction("Rotate Right 90°")
+        self._rotate_right_action.setShortcut("Ctrl+R")
+        self._rotate_right_action.triggered.connect(lambda: self._rotate_current_image(90))
+        
+        rotate_180_action = image_menu.addAction("Rotate 180°")
+        rotate_180_action.triggered.connect(lambda: self._rotate_current_image(180))
+        
+        image_menu.addSeparator()
+        
+        straighten_action = image_menu.addAction("Straighten...")
+        straighten_action.setShortcut("Ctrl+T")
+        straighten_action.triggered.connect(lambda: self._show_straighten_dialog())
+        
+        align_action = image_menu.addAction("Align to Line")
+        align_action.triggered.connect(lambda: self._set_tool(ToolType.ALIGN))
+        
+        image_menu.addSeparator()
+        
+        self._grid_action = image_menu.addAction("Show Alignment Grid")
+        self._grid_action.setShortcut("Ctrl+G")
+        self._grid_action.setCheckable(True)
+        self._grid_action.toggled.connect(self._canvas.set_grid_visible)
+        
         # Data menu
         data_menu = menubar.addMenu("&Data")
         
@@ -244,8 +295,10 @@ class MainWindow(QMainWindow):
             (ToolType.PAN, "Pan", "H"),
             (ToolType.POLYGON, "Polygon", "P"),
             (ToolType.SMART_POLYGON, "Smart", "S"),
+            (ToolType.SAM3_INTERACTIVE, "SAM3", "Shift+S"),
             (ToolType.BBOX, "BBox", "B"),
             (ToolType.OBB, "OBB", "O"),
+            (ToolType.ALIGN, "Align", "L"),
         ]
         
         self._tool_actions = {}
@@ -256,6 +309,13 @@ class MainWindow(QMainWindow):
             action.triggered.connect(lambda checked, t=tool_type: self._set_tool(t))
             toolbar.addAction(action)
             self._tool_actions[tool_type] = action
+
+        # Image rotation buttons
+        toolbar.addSeparator()
+        self._rotate_left_action.setIconText("⟲ 90°")
+        self._rotate_right_action.setIconText("⟳ 90°")
+        toolbar.addAction(self._rotate_left_action)
+        toolbar.addAction(self._rotate_right_action)
     
     def _setup_dock_widgets(self):
         """Setup right dock widgets."""
@@ -317,6 +377,9 @@ class MainWindow(QMainWindow):
         
         # Connect SAM3 panel signals
         self._sam3_panel.predict_requested.connect(self._on_sam3_panel_predict)
+        self._sam3_panel.interactive_tool_requested.connect(
+            lambda: self._set_tool(ToolType.SAM3_INTERACTIVE)
+        )
         self._sam3_panel.accept_all_requested.connect(self._accept_all_proposals)
         self._sam3_panel.reject_all_requested.connect(self._reject_all_proposals)
         
@@ -373,6 +436,8 @@ class MainWindow(QMainWindow):
         """Connect internal signals."""
         # Canvas signals
         self._canvas.zoom_changed.connect(self._on_zoom_changed)
+        self._canvas.prev_image_requested.connect(self._prev_image)
+        self._canvas.next_image_requested.connect(self._next_image)
         self._scene.annotation_selected.connect(self._on_annotation_selected)
         self._scene.vertex_moved.connect(self._on_vertex_moved)
         
@@ -470,6 +535,10 @@ class MainWindow(QMainWindow):
         # Update toolbar
         for tt, action in self._tool_actions.items():
             action.setChecked(tt == tool_type)
+
+        # Load the SAM3 point/box model up front so the first click is fast
+        if tool_type == ToolType.SAM3_INTERACTIVE:
+            self._ensure_sam3_interactive_loaded()
     
     # Project handling
     def _new_project(self):
@@ -687,6 +756,138 @@ class MainWindow(QMainWindow):
                 self._current_tool.on_image_changing()
             if self._project.prev_image():
                 self._load_current_image()
+    
+    # Image rotation
+    def _rotate_current_image(self, angle: float,
+                              mode: RotationMode = RotationMode.EXPAND):
+        """Rotate the current image file by `angle` degrees clockwise."""
+        if not self._project or not self._project.current_image:
+            self._update_status("No image to rotate")
+            return
+        
+        # Commit in-progress tool work (e.g. pending SAM mask) so it rotates too
+        if self._current_tool:
+            self._current_tool.on_image_changing()
+            self._current_tool.cancel()
+        
+        entry = self._project.current_image
+        path = entry.path
+        try:
+            before_bytes = Path(path).read_bytes()
+        except OSError as e:
+            QMessageBox.warning(self, "Rotate Image", f"Cannot read image:\n{e}")
+            return
+        
+        image = read_image(path)
+        if image is None:
+            QMessageBox.warning(self, "Rotate Image", f"Cannot decode image:\n{path}")
+            return
+        
+        h, w = image.shape[:2]
+        matrix, new_w, new_h = rotation_geometry(w, h, angle, mode)
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            after_bytes = encode_image(rotate_pixels(image, angle, mode), path)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if after_bytes is None:
+            QMessageBox.warning(self, "Rotate Image",
+                                f"Cannot save images of type '{Path(path).suffix}'")
+            return
+        
+        _, dropped = transform_annotations(entry.annotations, matrix, new_w, new_h)
+        if dropped:
+            reply = QMessageBox.question(
+                self, "Rotate Image",
+                f"{dropped} annotation(s) would fall completely outside the "
+                f"rotated image and be removed.\nContinue?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+            )
+            if reply != QMessageBox.Yes:
+                return
+        
+        backup_original(path)
+        
+        cmd = RotateImageCommand(entry, f"Rotate image {angle:+g}°",
+                                 before_bytes, after_bytes,
+                                 (w, h), (new_w, new_h), matrix,
+                                 self._handle_rotation_command)
+        self._undo_stack.push(cmd)
+    
+    def _handle_rotation_command(self, action: str, entry, arg):
+        """Callback from RotateImageCommand after the file was rewritten."""
+        if action == "rotate_failed":
+            QMessageBox.warning(self, "Rotate Image",
+                                f"Could not write {entry.filename}:\n{arg}")
+            return
+        
+        # File contents changed: drop anything cached for the old pixels
+        QPixmapCache.clear()
+        self._sam_service.invalidate_image(entry.path)
+        if self._sam3_interactive_service:
+            self._sam3_interactive_service.invalidate_image(entry.path)
+        
+        if self._project and entry is self._project.current_image:
+            self._load_current_image()
+        self._update_save_state(clean=False)
+        
+        msg = f"{entry.filename}: {entry.width}x{entry.height}"
+        if arg:
+            msg += f" ({arg} annotation(s) outside the image were removed)"
+        self._update_status(msg)
+    
+    def _show_straighten_dialog(self, initial_angle: float = 0.0):
+        """Fine-angle rotation with live preview and alignment grid."""
+        if not self._project or not self._project.current_image:
+            self._update_status("No image to straighten")
+            return
+        
+        if self._current_tool:
+            self._current_tool.on_image_changing()
+            self._current_tool.cancel()
+        
+        try:
+            mode = RotationMode(self._settings.value("straightenMode", RotationMode.EXPAND.value))
+        except ValueError:
+            mode = RotationMode.EXPAND
+        show_grid = self._settings.value("straightenGrid", True, type=bool)
+        
+        w, h = self._scene.image_size
+        
+        def preview(angle, preview_mode):
+            frame = None
+            if preview_mode != RotationMode.EXPAND:
+                _, new_w, new_h = rotation_geometry(w, h, angle, preview_mode)
+                frame = (new_w, new_h)
+            self._canvas.set_preview_rotation(angle, frame)
+        
+        dialog = StraightenDialog(initial_angle, mode, show_grid, self)
+        dialog.preview_changed.connect(preview)
+        dialog.grid_toggled.connect(self._canvas.set_grid_visible)
+        
+        # Keep the dialog out of the way of the image
+        canvas_tr = self._canvas.mapToGlobal(self._canvas.rect().topRight())
+        dialog.adjustSize()
+        dialog.move(canvas_tr.x() - dialog.width() - 20, canvas_tr.y() + 20)
+        
+        accepted = dialog.exec() == StraightenDialog.Accepted
+        
+        self._canvas.clear_preview_rotation()
+        self._canvas.set_grid_visible(self._grid_action.isChecked())
+        self._settings.setValue("straightenMode", dialog.mode.value)
+        self._settings.setValue("straightenGrid", dialog.show_grid)
+        
+        if accepted and abs(dialog.angle) >= 0.05:
+            self._rotate_current_image(dialog.angle, dialog.mode)
+    
+    def _on_align_line_drawn(self, x1: float, y1: float, x2: float, y2: float):
+        """Straighten so the drawn line becomes horizontal or vertical."""
+        angle = angle_to_nearest_axis(x1, y1, x2, y2)
+        self._set_tool(ToolType.SELECT)
+        if abs(angle) < 0.05:
+            self._update_status("Image is already aligned with that line")
+            return
+        self._show_straighten_dialog(angle)
     
     # Annotation handling
     def _on_polygon_created(self, annotation: PolygonAnnotation):
@@ -1121,37 +1322,94 @@ class MainWindow(QMainWindow):
     # Export
     def _export_yolo_detection(self):
         """Export to YOLO detection format."""
-        if not self._project:
-            return
-        
-        path = QFileDialog.getExistingDirectory(self, "Export YOLO Detection")
-        if path:
-            # Debug: log annotation counts before export
-            for img in self._project.images:
-                print(f"[Export Debug] {img.filename}: {len(img.annotations)} annotations")
-                for ann in img.annotations:
-                    print(f"  - {ann.id[:8]}... class_id={ann.class_id} class_name={ann.class_name}")
-            if YOLOExporter.export_detection(self._project, path):
-                QMessageBox.information(self, "Export", "YOLO detection export complete!")
-            else:
-                QMessageBox.warning(self, "Export", "Export failed!")
+        self._export_with_split("Export YOLO Detection", "detect")
     
     def _export_yolo_segmentation(self):
         """Export to YOLO segmentation format."""
-        if not self._project:
+        self._export_with_split("Export YOLO Segmentation", "segment")
+    
+    def _export_with_split(self, title: str, fmt: str):
+        """Ask for train/val/test split, then export images + labels per split."""
+        if not self._project or not self._project.images:
+            QMessageBox.information(self, title, "No images to export.")
             return
         
-        path = QFileDialog.getExistingDirectory(self, "Export YOLO Segmentation")
-        if path:
-            # Debug: log annotation counts before export
-            for img in self._project.images:
-                print(f"[Export Debug] {img.filename}: {len(img.annotations)} annotations")
-                for ann in img.annotations:
-                    print(f"  - {ann.id[:8]}... class_id={ann.class_id} class_name={ann.class_name} type={type(ann).__name__}")
-            if YOLOExporter.export_segmentation(self._project, path):
-                QMessageBox.information(self, "Export", "YOLO segmentation export complete!")
-            else:
-                QMessageBox.warning(self, "Export", "Export failed!")
+        # Commit in-progress tool work (e.g. pending SAM mask) so it is exported
+        if self._current_tool:
+            self._current_tool.on_image_changing()
+        
+        num_total = len(self._project.images)
+        num_labeled = sum(1 for img in self._project.images if img.annotations)
+        
+        try:
+            ratios = tuple(int(v) for v in self._settings.value(
+                "exportSplitRatios", list(DEFAULT_RATIOS)))
+            if len(ratios) != 3:
+                raise ValueError
+        except (TypeError, ValueError):
+            ratios = DEFAULT_RATIOS
+        settings = SplitSettings(
+            ratios=ratios,
+            seed=int(self._settings.value("exportSplitSeed", 42)),
+            include_unlabeled=self._settings.value("exportSplitUnlabeled", False, type=bool),
+        )
+        
+        dialog = SplitDialog(title, num_labeled, num_total, settings, self)
+        if dialog.exec() != SplitDialog.Accepted:
+            return
+        settings = dialog.settings
+        self._settings.setValue("exportSplitRatios", list(settings.ratios))
+        self._settings.setValue("exportSplitSeed", settings.seed)
+        self._settings.setValue("exportSplitUnlabeled", settings.include_unlabeled)
+        
+        path = QFileDialog.getExistingDirectory(self, f"{title} — choose output folder")
+        if not path:
+            return
+        
+        existing = existing_dataset_dirs(path, fmt)
+        if existing:
+            reply = QMessageBox.question(
+                self, title,
+                "The output folder already contains a dataset:\n  "
+                + "\n  ".join(existing[:6])
+                + "\n\nFiles with the same name will be overwritten and old files "
+                  "will stay mixed in. Continue anyway?\n"
+                  "(Tip: choose an empty folder for a clean dataset.)",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+            )
+            if reply != QMessageBox.Yes:
+                return
+        
+        progress = QProgressDialog("Exporting images and labels...", "Cancel", 0, 0, self)
+        progress.setWindowTitle(title)
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(300)
+        
+        def on_progress(done: int, total: int) -> bool:
+            progress.setMaximum(total)
+            progress.setValue(done)
+            QApplication.processEvents()
+            return not progress.wasCanceled()
+        
+        try:
+            counts = export_split(self._project, path, fmt, settings, on_progress)
+        except ExportCancelled:
+            progress.close()
+            QMessageBox.information(self, title, "Export cancelled (partially written files remain).")
+            return
+        except Exception as e:
+            progress.close()
+            import traceback
+            traceback.print_exc()
+            QMessageBox.warning(self, title, f"Export failed:\n{e}")
+            return
+        progress.close()
+        
+        QMessageBox.information(
+            self, title,
+            f"Exported {sum(counts.values())} images to:\n{path}\n\n"
+            f"train: {counts['train']}\nval: {counts['val']}\ntest: {counts['test']}"
+        )
     
     def _export_coco(self):
         """Export to COCO JSON."""
@@ -1169,27 +1427,11 @@ class MainWindow(QMainWindow):
     
     def _export_sam2(self):
         """Export to SAM 2 format."""
-        if not self._project:
-            return
-        
-        path = QFileDialog.getExistingDirectory(self, "Export SAM 2 Format")
-        if path:
-            if SAM2Exporter.export(self._project, path):
-                QMessageBox.information(self, "Export", "SAM 2 export complete!")
-            else:
-                QMessageBox.warning(self, "Export", "Export failed!")
+        self._export_with_split("Export SAM 2", "sam2")
     
     def _export_yolo_obb(self):
         """Export to YOLO OBB format."""
-        if not self._project:
-            return
-        
-        path = QFileDialog.getExistingDirectory(self, "Export YOLO OBB")
-        if path:
-            if YOLOExporter.export_obb(self._project, path):
-                QMessageBox.information(self, "Export", "YOLO OBB export complete!")
-            else:
-                QMessageBox.warning(self, "Export", "Export failed!")
+        self._export_with_split("Export YOLO OBB", "obb")
     
     def _import_yolo_labels(self):
         """Import YOLO labels from a file."""
@@ -1506,6 +1748,75 @@ class MainWindow(QMainWindow):
     def _update_sam_status(self, status: str):
         """Update SAM status in status bar."""
         self._sam_label.setText(f"SAM: {status}")
+
+    # SAM3 point/box prompts
+    def _ensure_sam3_interactive_loaded(self) -> bool:
+        """Load the interactive SAM3 model (point/box prompts) if it isn't loaded yet."""
+        checkpoint = self._sam3_text_settings.checkpoint_path
+        service = self._sam3_interactive_service
+        if service and service.is_loaded and service.settings.checkpoint_path == checkpoint:
+            return True
+
+        text = self._sam3_text_settings
+        settings = SamSettings(
+            checkpoint_path=checkpoint,
+            device=text.device,
+            mask_threshold=text.mask_threshold,
+            min_area=text.min_area,
+            simplification_epsilon=text.simplification_epsilon,
+            max_vertices=text.max_vertices,
+        )
+        service = SamService(settings)
+
+        self._update_sam_status("Loading SAM3 point/box model...")
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        QApplication.processEvents()
+        try:
+            loaded = service.load_model()
+        finally:
+            QApplication.restoreOverrideCursor()
+
+        if not loaded:
+            self._update_sam_status("SAM3 load failed")
+            self._sam3_panel.set_status(f"Failed to load SAM3 from {checkpoint}", is_error=True)
+            QMessageBox.warning(
+                self, "SAM3",
+                "Failed to load the SAM3 model for point/box prompts.\n\n"
+                f"Make sure the checkpoint exists at:\n{checkpoint}\n\n"
+                "Check the console for details."
+            )
+            return False
+
+        self._sam3_interactive_service = service
+        self._sam3_interactive_manager = SamInferenceManager(service, self)
+        self._sam3_interactive_manager.result_ready.connect(self._on_sam3_interactive_result)
+        self._sam3_interactive_manager.status_changed.connect(self._update_sam_status)
+        self._update_sam_status(service.get_device_info())
+        return True
+
+    def _on_sam3_interactive_requested(self, prompt):
+        """Handle a point/box inference request from the SAM3 tool."""
+        if not self._project or not self._project.current_image:
+            return
+
+        if not self._ensure_sam3_interactive_loaded():
+            return
+
+        sam3_tool = self._tools[ToolType.SAM3_INTERACTIVE]
+        self._pending_sam3_session = sam3_tool.get_current_session()
+
+        self._sam3_interactive_manager.request_inference(
+            self._project.current_image.path,
+            prompt.positive_points,
+            prompt.negative_points,
+            prompt.box,
+        )
+
+    def _on_sam3_interactive_result(self, result):
+        """Handle a point/box inference result for the SAM3 tool."""
+        if result.success and result.polygons:
+            session_id = getattr(self, '_pending_sam3_session', -1)
+            self._tools[ToolType.SAM3_INTERACTIVE].set_mask_candidates(result.polygons, session_id)
     
     # SAM3 Text Segmentation
     def _show_sam3_text_dialog(self):
@@ -1684,8 +1995,10 @@ class MainWindow(QMainWindow):
             total = len(self._project.images)
             name = self._project.current_image.filename
             self._image_label.setText(f"{idx}/{total}: {name}")
+            self._canvas.set_navigation_state(idx > 1, idx < total)
         else:
             self._image_label.setText("No image")
+            self._canvas.set_navigation_state(False, False)
     
     def _update_save_state(self, clean: bool):
         """Update save state indicator."""

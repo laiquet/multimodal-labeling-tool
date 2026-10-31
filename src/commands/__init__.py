@@ -14,4 +14,5 @@ from .undo_commands import (
     RejectProposalCommand,
     AcceptAllProposalsCommand,
     RejectAllProposalsCommand,
+    RotateImageCommand,
 )

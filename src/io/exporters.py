@@ -4,7 +4,7 @@ Export functionality for YOLO and COCO formats.
 import json
 import os
 from pathlib import Path
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Tuple
 from datetime import datetime
 
 from ..models import Project, ImageEntry, PolygonAnnotation, BBoxAnnotation, OBBAnnotation
@@ -18,107 +18,17 @@ class YOLOExporter:
     Segmentation format: class x1 y1 x2 y2 ... (normalized polygon)
     """
     
+    TASKS = ("detect", "segment", "obb")
+    
     @classmethod
     def export_detection(cls, project: Project, output_dir: str) -> bool:
         """Export to YOLO detection format."""
-        try:
-            output_path = Path(output_dir)
-            labels_dir = output_path / "labels"
-            labels_dir.mkdir(parents=True, exist_ok=True)
-            
-            # Write class names
-            cls._write_classes(project, output_path)
-            
-            # Export each image
-            for image in project.images:
-                if not image.annotations:
-                    continue
-                
-                label_file = labels_dir / (Path(image.filename).stem + ".txt")
-                lines = []
-                
-                for ann in image.annotations:
-                    if isinstance(ann, PolygonAnnotation):
-                        # Convert polygon to bbox
-                        bbox = ann.get_bounding_box()
-                        x, y, w, h = bbox
-                    else:
-                        x, y, w, h = ann.x, ann.y, ann.width, ann.height
-                    
-                    # Normalize coordinates
-                    if image.width > 0 and image.height > 0:
-                        cx = (x + w/2) / image.width
-                        cy = (y + h/2) / image.height
-                        nw = w / image.width
-                        nh = h / image.height
-                        
-                        # Clip to bounds
-                        cx = max(0, min(1, cx))
-                        cy = max(0, min(1, cy))
-                        nw = max(0, min(1, nw))
-                        nh = max(0, min(1, nh))
-                        
-                        lines.append(f"{ann.class_id} {cx:.6f} {cy:.6f} {nw:.6f} {nh:.6f}")
-                
-                with open(label_file, 'w') as f:
-                    f.write('\n'.join(lines) + '\n')
-            
-            return True
-            
-        except Exception as e:
-            print(f"Export error: {e}")
-            return False
+        return cls._export_flat(project, output_dir, "detect")
     
     @classmethod
     def export_segmentation(cls, project: Project, output_dir: str) -> bool:
         """Export to YOLO segmentation format."""
-        try:
-            output_path = Path(output_dir)
-            labels_dir = output_path / "labels"
-            labels_dir.mkdir(parents=True, exist_ok=True)
-            
-            # Write class names
-            cls._write_classes(project, output_path)
-            
-            # Export each image
-            for image in project.images:
-                if not image.annotations:
-                    continue
-                
-                label_file = labels_dir / (Path(image.filename).stem + ".txt")
-                lines = []
-                
-                for ann in image.annotations:
-                    if isinstance(ann, PolygonAnnotation):
-                        points = ann.points
-                    else:
-                        # Convert bbox to polygon
-                        points = [
-                            (ann.x, ann.y),
-                            (ann.x + ann.width, ann.y),
-                            (ann.x + ann.width, ann.y + ann.height),
-                            (ann.x, ann.y + ann.height),
-                        ]
-                    
-                    if image.width > 0 and image.height > 0:
-                        # Normalize and format
-                        norm_points = []
-                        for px, py in points:
-                            nx = max(0, min(1, px / image.width))
-                            ny = max(0, min(1, py / image.height))
-                            norm_points.extend([f"{nx:.6f}", f"{ny:.6f}"])
-                        
-                        line = f"{ann.class_id} " + " ".join(norm_points)
-                        lines.append(line)
-                
-                with open(label_file, 'w') as f:
-                    f.write('\n'.join(lines) + '\n')
-            
-            return True
-            
-        except Exception as e:
-            print(f"Export error: {e}")
-            return False
+        return cls._export_flat(project, output_dir, "segment")
     
     @classmethod
     def export_obb(cls, project: Project, output_dir: str) -> bool:
@@ -127,6 +37,11 @@ class YOLOExporter:
         OBB format: class_id x1 y1 x2 y2 x3 y3 x4 y4 (normalized)
         Each line has 4 corner points of the oriented bounding box.
         """
+        return cls._export_flat(project, output_dir, "obb")
+    
+    @classmethod
+    def _export_flat(cls, project: Project, output_dir: str, task: str) -> bool:
+        """Write all label files into a single labels/ folder (no split)."""
         try:
             output_path = Path(output_dir)
             labels_dir = output_path / "labels"
@@ -141,70 +56,133 @@ class YOLOExporter:
                     continue
                 
                 label_file = labels_dir / (Path(image.filename).stem + ".txt")
-                lines = []
-                
-                for ann in image.annotations:
-                    if isinstance(ann, OBBAnnotation):
-                        # OBB: use the 4 corner points directly
-                        points = ann.points
-                    elif isinstance(ann, PolygonAnnotation):
-                        # Polygon: use the axis-aligned bounding box corners
-                        bbox = ann.get_bounding_box()
-                        x, y, w, h = bbox
-                        points = [
-                            (x, y), (x + w, y),
-                            (x + w, y + h), (x, y + h)
-                        ]
-                    else:
-                        # BBox: use the 4 corners
-                        points = [
-                            (ann.x, ann.y),
-                            (ann.x + ann.width, ann.y),
-                            (ann.x + ann.width, ann.y + ann.height),
-                            (ann.x, ann.y + ann.height)
-                        ]
-                    
-                    if image.width > 0 and image.height > 0 and len(points) == 4:
-                        # Normalize coordinates
-                        norm_coords = []
-                        for px, py in points:
-                            nx = max(0, min(1, px / image.width))
-                            ny = max(0, min(1, py / image.height))
-                            norm_coords.extend([f"{nx:.6f}", f"{ny:.6f}"])
-                        
-                        line = f"{ann.class_id} " + " ".join(norm_coords)
-                        lines.append(line)
-                
-                with open(label_file, 'w') as f:
-                    f.write('\n'.join(lines) + '\n')
+                cls.write_label_file(label_file, cls.label_lines(image, task))
             
             return True
-            
+        
         except Exception as e:
             print(f"Export error: {e}")
             return False
     
     @classmethod
-    def _write_classes(cls, project: Project, output_path: Path):
-        """Write classes.txt and data.yaml."""
+    def write_label_file(cls, label_file: Path, lines: List[str]):
+        with open(label_file, 'w') as f:
+            f.write('\n'.join(lines) + '\n' if lines else '')
+    
+    @classmethod
+    def label_lines(cls, image: ImageEntry, task: str) -> List[str]:
+        """Build the YOLO label lines for one image ('detect', 'segment' or 'obb')."""
+        if image.width <= 0 or image.height <= 0:
+            return []
+        builder = {
+            "detect": cls._detection_line,
+            "segment": cls._segmentation_line,
+            "obb": cls._obb_line,
+        }[task]
+        lines = []
+        for ann in image.annotations:
+            line = builder(ann, image.width, image.height)
+            if line:
+                lines.append(line)
+        return lines
+    
+    @staticmethod
+    def _norm_points(points, width: int, height: int) -> str:
+        coords = []
+        for px, py in points:
+            nx = max(0, min(1, px / width))
+            ny = max(0, min(1, py / height))
+            coords.extend([f"{nx:.6f}", f"{ny:.6f}"])
+        return " ".join(coords)
+    
+    @classmethod
+    def _detection_line(cls, ann, width: int, height: int) -> Optional[str]:
+        if isinstance(ann, (PolygonAnnotation, OBBAnnotation)):
+            # Convert polygon to bbox
+            x, y, w, h = ann.get_bounding_box()
+        else:
+            x, y, w, h = ann.x, ann.y, ann.width, ann.height
+        
+        # Normalize coordinates and clip to bounds
+        cx = max(0, min(1, (x + w/2) / width))
+        cy = max(0, min(1, (y + h/2) / height))
+        nw = max(0, min(1, w / width))
+        nh = max(0, min(1, h / height))
+        return f"{ann.class_id} {cx:.6f} {cy:.6f} {nw:.6f} {nh:.6f}"
+    
+    @classmethod
+    def _segmentation_line(cls, ann, width: int, height: int) -> Optional[str]:
+        if isinstance(ann, (PolygonAnnotation, OBBAnnotation)):
+            points = ann.points
+        else:
+            # Convert bbox to polygon
+            points = [
+                (ann.x, ann.y),
+                (ann.x + ann.width, ann.y),
+                (ann.x + ann.width, ann.y + ann.height),
+                (ann.x, ann.y + ann.height),
+            ]
+        return f"{ann.class_id} " + cls._norm_points(points, width, height)
+    
+    @classmethod
+    def _obb_line(cls, ann, width: int, height: int) -> Optional[str]:
+        if isinstance(ann, OBBAnnotation):
+            # OBB: use the 4 corner points directly
+            points = ann.points
+        elif isinstance(ann, PolygonAnnotation):
+            # Polygon: use the axis-aligned bounding box corners
+            x, y, w, h = ann.get_bounding_box()
+            points = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
+        else:
+            # BBox: use the 4 corners
+            points = [
+                (ann.x, ann.y),
+                (ann.x + ann.width, ann.y),
+                (ann.x + ann.width, ann.y + ann.height),
+                (ann.x, ann.y + ann.height)
+            ]
+        if len(points) != 4:
+            return None
+        return f"{ann.class_id} " + cls._norm_points(points, width, height)
+    
+    @classmethod
+    def _write_classes(cls, project: Project, output_path: Path,
+                       splits: Optional[Dict[str, str]] = None):
+        """
+        Write classes.txt and data.yaml.
+        
+        splits maps 'train'/'val'/'test' to image folders relative to the
+        dataset root. Without splits, everything points at images/.
+        """
         # classes.txt
         classes_file = output_path / "classes.txt"
         with open(classes_file, 'w') as f:
             for c in sorted(project.classes, key=lambda x: x.id):
                 f.write(f"{c.name}\n")
         
+        if splits is None:
+            splits = {"train": "images", "val": "images"}
+        
         # data.yaml for YOLO training
         data_yaml = output_path / "data.yaml"
-        class_names = [c.name for c in sorted(project.classes, key=lambda x: x.id)]
+        # Class ids may have gaps after deletions; YOLO needs ids 0..nc-1
+        by_id = {c.id: c.name for c in project.classes}
+        nc = max(by_id) + 1 if by_id else 0
         
         with open(data_yaml, 'w') as f:
             f.write(f"# YOLO Dataset\n")
             f.write(f"# Generated: {datetime.now().isoformat()}\n\n")
-            f.write(f"path: {output_path}\n")
-            f.write(f"train: images/train\n")
-            f.write(f"val: images/val\n\n")
-            f.write(f"nc: {len(class_names)}\n")
-            f.write(f"names: {class_names}\n")
+            # No 'path:' key on purpose: Ultralytics then resolves the split
+            # folders relative to this file, so the dataset can be moved
+            # (e.g. uploaded to Colab / Google Drive) without editing it.
+            for key in ("train", "val", "test"):
+                if key in splits:
+                    f.write(f"{key}: {splits[key]}\n")
+            f.write(f"\nnc: {nc}\n")
+            f.write("names:\n")
+            for class_id in range(nc):
+                name = by_id.get(class_id, f"class_{class_id}")
+                f.write(f"  {class_id}: {json.dumps(name)}\n")
     
     @classmethod
     def import_labels(cls, label_file: str, image: ImageEntry, 
@@ -652,56 +630,10 @@ class SAM2Exporter:
                 if not image.annotations:
                     continue
                 
-                # Build image info
-                sam2_data = {
-                    "image": {
-                        "image_id": img_idx + 1,
-                        "license": 1,
-                        "file_name": image.filename,
-                        "height": image.height,
-                        "width": image.width,
-                        "date_captured": datetime.now().isoformat(),
-                    },
-                    "annotations": []
-                }
-                
-                ann_id = 1
-                for ann in image.annotations:
-                    if isinstance(ann, PolygonAnnotation):
-                        # Convert polygon to mask then RLE
-                        mask = cls._polygon_to_mask(
-                            ann.points, image.width, image.height
-                        )
-                        rle = cls._mask_to_rle(mask)
-                        bbox = ann.get_bounding_box()
-                        area = ann.area
-                    else:
-                        # BBox annotation - create rectangular mask
-                        mask = cls._bbox_to_mask(
-                            ann.x, ann.y, ann.width, ann.height,
-                            image.width, image.height
-                        )
-                        rle = cls._mask_to_rle(mask)
-                        bbox = (ann.x, ann.y, ann.width, ann.height)
-                        area = ann.area
-                    
-                    sam2_ann = {
-                        "id": ann_id,
-                        "category_id": ann.class_id,
-                        "bbox": list(bbox),
-                        "area": area,
-                        "segmentation": {
-                            "counts": rle,
-                            "size": [image.height, image.width]
-                        }
-                    }
-                    sam2_data["annotations"].append(sam2_ann)
-                    ann_id += 1
-                
                 # Write JSON file for this image
                 json_file = output_path / (Path(image.filename).stem + ".json")
                 with open(json_file, 'w') as f:
-                    json.dump(sam2_data, f, indent=2)
+                    json.dump(cls.build_image_data(image, img_idx + 1), f, indent=2)
             
             return True
             
@@ -710,6 +642,57 @@ class SAM2Exporter:
             import traceback
             traceback.print_exc()
             return False
+    
+    @classmethod
+    def build_image_data(cls, image: ImageEntry, image_id: int,
+                         file_name: Optional[str] = None) -> dict:
+        """Build the SAM 2 JSON content (image info + RLE masks) for one image."""
+        sam2_data = {
+            "image": {
+                "image_id": image_id,
+                "license": 1,
+                "file_name": file_name or image.filename,
+                "height": image.height,
+                "width": image.width,
+                "date_captured": datetime.now().isoformat(),
+            },
+            "annotations": []
+        }
+        
+        ann_id = 1
+        for ann in image.annotations:
+            if isinstance(ann, (PolygonAnnotation, OBBAnnotation)):
+                # Convert polygon to mask then RLE
+                mask = cls._polygon_to_mask(
+                    ann.points, image.width, image.height
+                )
+                rle = cls._mask_to_rle(mask)
+                bbox = ann.get_bounding_box()
+                area = ann.area
+            else:
+                # BBox annotation - create rectangular mask
+                mask = cls._bbox_to_mask(
+                    ann.x, ann.y, ann.width, ann.height,
+                    image.width, image.height
+                )
+                rle = cls._mask_to_rle(mask)
+                bbox = (ann.x, ann.y, ann.width, ann.height)
+                area = ann.area
+            
+            sam2_ann = {
+                "id": ann_id,
+                "category_id": ann.class_id,
+                "bbox": list(bbox),
+                "area": area,
+                "segmentation": {
+                    "counts": rle,
+                    "size": [image.height, image.width]
+                }
+            }
+            sam2_data["annotations"].append(sam2_ann)
+            ann_id += 1
+        
+        return sam2_data
     
     @classmethod
     def _polygon_to_mask(cls, points: list, width: int, height: int):
@@ -847,7 +830,7 @@ class SAM2Exporter:
         return mask
     
     @classmethod
-    def _mask_to_polygon(cls, mask) -> List[Tuple[float, float]]:
+    def _mask_to_polygon(cls, mask) -> List[tuple[float, float]]:
         """Convert binary mask to polygon points using contours."""
         try:
             import cv2

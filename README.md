@@ -13,20 +13,22 @@ A professional desktop image annotation tool built with PySide6, featuring manua
 - **Pan Tool** (H) — Navigate the canvas
 - **Polygon Tool** (P) — Create manual polygon annotations
 - **Smart Polygon Tool** (S) — AI-assisted annotation using SAM point/box prompts
+- **SAM3 Point/Box Tool** (Shift+S) — The same point/box workflow, powered by SAM3
 - **BBox Tool** (B) — Create bounding box annotations
 - **OBB Tool** (O) — Create oriented bounding box annotations
 
 ### SAM2 Integration (Point/Box Prompts)
 - Automatic SAM model type detection (vit_h, vit_l, vit_b)
-- Positive/negative click prompts`
-- Box prompt support (Shift+drag)
+- Positive/negative click prompts
+- Box prompts (drag a rectangle), combinable with clicks to refine the same object
 - Multiple mask candidate selection
 - Auto-accept on tool switch or image change
 - Configurable mask-to-polygon conversion (threshold, min area, simplification epsilon, max vertices, top-K candidates)
 
-### SAM3 Text Prompts
+### SAM3 Text, Point and Box Prompts
 - **Text-based segmentation** — Describe objects to segment (e.g., "person", "car")
-- Uses Ultralytics SAM3SemanticPredictor
+- **Point/box segmentation** — Click or draw a box to segment a single object (SAM3 tool, Shift+S)
+- Uses Ultralytics SAM3SemanticPredictor (text) and SAM3Predictor (points/boxes)
 - SAM3 dock panel alongside Annotations, Properties, YOLO
 - Proposal workflow with accept/reject buttons (with undo/redo support)
 - Confidence threshold control
@@ -192,6 +194,12 @@ python main.py
 5. Review proposals (shown with dashed outlines)
 6. Click **✓ Accept All** or **✗ Reject All**
 
+### SAM3 Point/Box Segmentation
+
+1. Click **🖱 Point / Box Tool** in the SAM3 panel, the **SAM3** toolbar button, or press **Shift+S** (the model loads on first use)
+2. Drag a box around an object and/or click points on it — same controls as the Smart Polygon Tool
+3. Press **Enter** to accept the mask as a polygon
+
 ### Data Generation
 
 1. Open **Data → Data Generation**
@@ -209,6 +217,7 @@ python main.py
 | Pan Tool | H |
 | Polygon Tool | P |
 | Smart Polygon | S |
+| SAM3 Point/Box Tool | Shift+S |
 | BBox Tool | B |
 | OBB Tool | O |
 | Save Work | Ctrl+S |
@@ -240,15 +249,18 @@ python main.py
 | Reassign class | Select annotation, click different class |
 | Deselect | Click empty area or Escape |
 
-### Smart Polygon Tool (S)
+### Smart Polygon Tool (S) and SAM3 Point/Box Tool (Shift+S)
 
 | Action | How to |
 |--------|--------|
-| Positive prompt | Left-click on object |
+| Box prompt | Drag a rectangle (starts a new object) |
+| Positive prompt | Left-click on object (refines the current box; otherwise starts a new object) |
+| Refine with a positive point | Shift+click |
 | Negative prompt | Right-click on background |
-| Box prompt | Shift+drag rectangle |
+| Undo last prompt | Backspace |
 | Cycle candidates | Tab |
 | Accept mask | Enter |
+| Cancel | Escape |
 | Auto-accept | Switch to another tool or change image |
 
 ### SAM3 Panel

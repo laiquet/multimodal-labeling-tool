@@ -272,3 +272,63 @@ class RejectAllProposalsCommand(QUndoCommand):
     def undo(self):
         for ann in self.annotations:
             self.update_callback("restore_proposal", ann)
+
+
+class RotateImageCommand(QUndoCommand):
+    """
+    Command to rotate an image file on disk and transform its annotations.
+
+    The rotated pixels are computed up-front; this command only swaps the
+    encoded file bytes and annotation lists, so undo restores the exact
+    original file contents.
+    """
+    
+    def __init__(self, image_entry, description: str,
+                 before_bytes: bytes, after_bytes: bytes,
+                 before_size: Tuple[int, int], after_size: Tuple[int, int],
+                 matrix, update_callback: Callable):
+        super().__init__(description)
+        self.image_entry = image_entry
+        self.before_bytes = before_bytes
+        self.after_bytes = after_bytes
+        self.before_size = before_size
+        self.after_size = after_size
+        self.matrix = matrix
+        self.update_callback = update_callback
+        self.before_annotations: Optional[list] = None
+        self.dropped = 0
+    
+    def redo(self):
+        from ..io.image_transform import transform_annotations, write_bytes_atomic
+        
+        entry = self.image_entry
+        try:
+            write_bytes_atomic(entry.path, self.after_bytes)
+        except Exception as e:
+            self.setObsolete(True)  # Removed from the stack by QUndoStack
+            self.update_callback("rotate_failed", entry, str(e))
+            return
+        
+        self.before_annotations = list(entry.annotations)
+        new_w, new_h = self.after_size
+        entry.annotations, self.dropped = transform_annotations(
+            self.before_annotations, self.matrix, new_w, new_h)
+        entry.width, entry.height = new_w, new_h
+        entry.dirty = True
+        self.update_callback("image_rotated", entry, self.dropped)
+    
+    def undo(self):
+        from ..io.image_transform import write_bytes_atomic
+        
+        entry = self.image_entry
+        try:
+            write_bytes_atomic(entry.path, self.before_bytes)
+        except Exception as e:
+            self.update_callback("rotate_failed", entry, str(e))
+            return
+        
+        if self.before_annotations is not None:
+            entry.annotations = list(self.before_annotations)
+        entry.width, entry.height = self.before_size
+        entry.dirty = True
+        self.update_callback("image_rotated", entry, 0)

@@ -1,5 +1,5 @@
 """
-SAM3 Panel - Dock widget for SAM3 text-based segmentation.
+SAM3 Panel - Dock widget for SAM3 text, point and box segmentation.
 """
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
@@ -11,11 +11,12 @@ from PySide6.QtCore import Qt, Signal
 
 class Sam3Panel(QWidget):
     """
-    Panel for SAM3 text-prompted segmentation settings and controls.
+    Panel for SAM3 segmentation: text prompts, plus point/box prompts on the canvas.
     """
-    
+
     # Signals
     predict_requested = Signal(list, float)  # text_prompts, confidence
+    interactive_tool_requested = Signal()  # activate the SAM3 point/box canvas tool
     accept_all_requested = Signal()
     reject_all_requested = Signal()
     
@@ -31,8 +32,8 @@ class Sam3Panel(QWidget):
         
         # Info label
         info_label = QLabel(
-            "Enter text prompts to segment matching objects.\n"
-            "Separate multiple prompts with commas."
+            "Text prompts segment every matching object (separate multiple prompts with commas).\n"
+            "Point and box prompts segment a single object."
         )
         info_label.setWordWrap(True)
         info_label.setStyleSheet("color: #666; font-size: 11px;")
@@ -55,7 +56,29 @@ class Sam3Panel(QWidget):
         prompt_layout.addWidget(examples_label)
         
         layout.addWidget(prompt_group)
-        
+
+        # Point / box prompt group
+        interactive_group = QGroupBox("Point && Box Prompt")
+        interactive_layout = QVBoxLayout(interactive_group)
+        interactive_layout.setSpacing(4)
+
+        interactive_help = QLabel(
+            "Segment one object on the canvas:\n"
+            "Drag = box, Left click = positive point,\n"
+            "Right click = negative point, Shift+click = refine,\n"
+            "Tab = next candidate, Enter = accept, Backspace = undo prompt"
+        )
+        interactive_help.setWordWrap(True)
+        interactive_help.setStyleSheet("color: #888; font-size: 10px;")
+        interactive_layout.addWidget(interactive_help)
+
+        self._interactive_btn = QPushButton("🖱 Point / Box Tool")
+        self._interactive_btn.setToolTip("Activate the SAM3 point/box tool (Shift+S)")
+        self._interactive_btn.clicked.connect(self.interactive_tool_requested.emit)
+        interactive_layout.addWidget(self._interactive_btn)
+
+        layout.addWidget(interactive_group)
+
         # Settings group
         settings_group = QGroupBox("Settings")
         settings_layout = QFormLayout(settings_group)
@@ -68,7 +91,7 @@ class Sam3Panel(QWidget):
         self._conf_spin.setDecimals(2)
         self._conf_spin.setValue(0.25)
         self._conf_spin.setToolTip("Minimum confidence for detection (lower = more detections)")
-        settings_layout.addRow("Confidence:", self._conf_spin)
+        settings_layout.addRow("Text confidence:", self._conf_spin)
         
         layout.addWidget(settings_group)
         
