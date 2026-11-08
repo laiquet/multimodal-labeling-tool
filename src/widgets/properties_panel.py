@@ -3,7 +3,7 @@ Properties panel for selected annotation.
 """
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QFormLayout, QLabel, QComboBox,
-    QLineEdit, QTextEdit, QCheckBox, QDoubleSpinBox
+    QLineEdit, QTextEdit, QCheckBox, QDoubleSpinBox, QSpinBox
 )
 from PySide6.QtCore import Qt, Signal
 
@@ -19,12 +19,14 @@ class PropertiesPanel(QWidget):
     
     class_changed = Signal(str, int)  # annotation_id, new_class_id
     notes_changed = Signal(str, str)  # annotation_id, notes
-    
+    track_id_changed = Signal(str, object)  # annotation_id, new id or None
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._annotation = None
         self._classes: List[ClassDefinition] = []
         self._image_size = (0, 0)  # Clips pixel counts to the image
+        self._mm_per_pixel = 0.0  # > 0: also show sizes in mm
         self._setup_ui()
     
     def _setup_ui(self):
@@ -64,10 +66,29 @@ class PropertiesPanel(QWidget):
         self._pixel_area_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         form.addRow("Pixel area:", self._pixel_area_label)
 
+        # Size along the image axes and along the object
+        self._size_label = QLabel("-")
+        self._size_label.setToolTip("Width × height along the image axes")
+        self._size_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        form.addRow("Size:", self._size_label)
+        self._length_label = QLabel("-")
+        self._length_label.setToolTip("Length × breadth along the object (tightest rotated rectangle) and its angle")
+        self._length_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        form.addRow("Length:", self._length_label)
+
         # Vertices (for polygon)
         self._vertices_label = QLabel("-")
         form.addRow("Vertices:", self._vertices_label)
-        
+
+        # Same physical object across images
+        self._track_spin = QSpinBox()
+        self._track_spin.setRange(0, 10_000_000)
+        self._track_spin.setSpecialValueText("none")
+        self._track_spin.setToolTip("Object ID: the same number on several images marks the same object "
+                                    "(set automatically with Edit → Link Object IDs from Previous Image)")
+        self._track_spin.editingFinished.connect(self._on_track_changed)
+        form.addRow("Object ID:", self._track_spin)
+
         layout.addLayout(form)
         
         # Notes
@@ -88,9 +109,16 @@ class PropertiesPanel(QWidget):
     def set_classes(self, classes: List[ClassDefinition]):
         """Set available classes for the combo box."""
         self._classes = classes
+        # Rebuilding the list must not look like the user picked another class
+        self._class_combo.blockSignals(True)
         self._class_combo.clear()
         for cls in classes:
             self._class_combo.addItem(cls.name, cls.id)
+        if self._annotation is not None:
+            index = self._class_combo.findData(self._annotation.class_id)
+            if index >= 0:
+                self._class_combo.setCurrentIndex(index)
+        self._class_combo.blockSignals(False)
     
     def set_annotation(self, annotation: Optional[Union[PolygonAnnotation, BBoxAnnotation]]):
         """Set the annotation to display."""
@@ -138,28 +166,55 @@ class PropertiesPanel(QWidget):
     
     def refresh_geometry(self):
         """Update the shape-derived fields after the annotation's points changed."""
+        from ..io.measure import dimensions, oriented_dimensions
+
         annotation = self._annotation
         if annotation is None:
             return
-        self._area_label.setText(f"{annotation.area:.1f} px²")
+        s = self._mm_per_pixel
+        mm2 = lambda px2: f"  ({px2 * s * s:,.2f} mm²)" if s > 0 else ""
+        mm = lambda px: f"{px * s:.2f} mm" if s > 0 else f"{px:.1f} px"
+
+        self._area_label.setText(f"{annotation.area:.1f} px²{mm2(annotation.area)}")
         if isinstance(annotation, PolygonAnnotation):
             self._vertices_label.setText(str(annotation.num_vertices))
 
         pixels = annotation.pixel_area(*self._image_size)
         if annotation.mask_area is not None:
-            self._pixel_area_label.setText(f"{pixels:,} px (SAM mask)")
+            self._pixel_area_label.setText(f"{pixels:,} px (SAM mask){mm2(pixels)}")
             self._pixel_area_label.setToolTip(
                 "Exact number of pixels in the SAM mask this shape was traced from"
             )
         else:
-            self._pixel_area_label.setText(f"{pixels:,} px")
+            self._pixel_area_label.setText(f"{pixels:,} px{mm2(pixels)}")
             self._pixel_area_label.setToolTip(
                 "Number of image pixels whose centers lie inside the shape"
             )
 
+        width, height = dimensions(annotation)
+        self._size_label.setText(f"{mm(width)} × {mm(height)}")
+        length, breadth, angle, _ = oriented_dimensions(annotation)
+        self._length_label.setText(f"{mm(length)} × {mm(breadth)}  at {angle:.0f}°")
+
+        self._track_spin.blockSignals(True)
+        self._track_spin.setValue(annotation.track_id or 0)
+        self._track_spin.blockSignals(False)
+
     def set_image_size(self, width: int, height: int):
         """Size of the current image, used to clip pixel counts."""
         self._image_size = (width, height)
+
+    def set_scale(self, mm_per_pixel: float):
+        """Millimetres per pixel (0 = pixels only)."""
+        self._mm_per_pixel = mm_per_pixel or 0.0
+        self.refresh_geometry()
+
+    def _on_track_changed(self):
+        if self._annotation is None:
+            return
+        value = self._track_spin.value() or None
+        if value != self._annotation.track_id:
+            self.track_id_changed.emit(self._annotation.id, value)
 
     def _show_empty(self):
         """Show empty state."""
@@ -168,6 +223,11 @@ class PropertiesPanel(QWidget):
         self._area_label.setText("-")
         self._pixel_area_label.setText("-")
         self._pixel_area_label.setToolTip("")
+        self._size_label.setText("-")
+        self._length_label.setText("-")
+        self._track_spin.blockSignals(True)
+        self._track_spin.setValue(0)
+        self._track_spin.blockSignals(False)
         self._vertices_label.setText("-")
         self._confidence_spin.setValue(0)
         self._notes_edit.clear()
@@ -179,7 +239,7 @@ class PropertiesPanel(QWidget):
             return
         
         new_class_id = self._class_combo.itemData(index)
-        if new_class_id != self._annotation.class_id:
+        if new_class_id is not None and new_class_id != self._annotation.class_id:
             self.class_changed.emit(self._annotation.id, new_class_id)
     
     def _on_notes_changed(self):

@@ -10,6 +10,11 @@ __pycache__/
 dist/
 build/
 *.egg
+.pytest_cache/
+
+# Tests (kept locally, not pushed)
+tests/
+pytest.ini
 
 # Virtual environment
 venv/

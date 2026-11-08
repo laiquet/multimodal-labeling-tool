@@ -6,9 +6,9 @@ export per-object measurements. Labels are read with the existing importers:
 YOLO .txt (detection, segmentation, OBB) and SAM 2 .json.
 """
 import contextlib
-import csv
 import io
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -17,14 +17,21 @@ import cv2
 import numpy as np
 
 from ..models import (
-    ImageEntry, PolygonAnnotation, BBoxAnnotation, OBBAnnotation, LabelStatus,
+    ImageEntry, PolygonAnnotation, BBoxAnnotation, OBBAnnotation,
 )
 from ..models.class_def import DEFAULT_COLORS
 from .exporters import YOLOExporter, SAM2Exporter
 from .image_transform import encode_image
+from .measure import (  # noqa: F401  (re-exported for existing callers)
+    annotation_type, is_plotted, dimensions, oriented_dimensions, measure,
+    write_measurements_csv, columns, format_length, MEASUREMENT_COLUMNS,
+)
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 LABEL_EXTENSIONS = (".txt", ".json")
+
+DIMENSIONS_AXIS = "axis"  # Width/height along the image axes
+DIMENSIONS_OBJECT = "object"  # Length/breadth along the object's own axes
 
 
 @dataclass
@@ -33,7 +40,9 @@ class PlotStyle:
     thickness: int = 0  # Outline width in px; 0 = scale with image size
     fill_opacity: float = 0.25  # 0 = outlines only
     show_labels: bool = True
-    show_dimensions: bool = True  # Width/height lines through each object's center
+    show_dimensions: bool = True  # Size lines through each object's center
+    dimension_mode: str = DIMENSIONS_AXIS
+    mm_per_pixel: float = 0.0  # > 0: label lengths in mm
 
 
 # Files ----------------------------------------------------------------------
@@ -145,65 +154,6 @@ def count_by_type(annotations) -> Dict[str, int]:
     return counts
 
 
-def annotation_type(ann) -> str:
-    if isinstance(ann, OBBAnnotation):
-        return "obb"
-    if isinstance(ann, PolygonAnnotation):
-        return "polygon"
-    return "bbox"
-
-
-def is_plotted(ann) -> bool:
-    """Unreviewed proposals aren't labels yet, so they're neither drawn nor measured."""
-    return getattr(ann, "label_status", None) != LabelStatus.PROPOSED
-
-
-def dimensions(ann) -> Tuple[float, float]:
-    """Width and height of the object in pixels, measured along the image axes."""
-    points = ann.outline()
-    if not points:
-        return 0.0, 0.0
-    xs = [p[0] for p in points]
-    ys = [p[1] for p in points]
-    return max(xs) - min(xs), max(ys) - min(ys)
-
-
-MEASUREMENT_COLUMNS = ["image", "object", "class_id", "class_name", "type",
-                       "area_px", "area_source", "width_px", "height_px"]
-
-
-def measure(image_name: str, annotations, image_width: int = 0, image_height: int = 0) -> List[dict]:
-    """
-    One row per object: pixel area (exact mask pixels when the label came from
-    a mask, otherwise the pixels inside the outline), width and height.
-    """
-    rows = []
-    plotted = [a for a in annotations if is_plotted(a)]
-    for index, ann in enumerate(plotted, 1):
-        width, height = dimensions(ann)
-        rows.append({
-            "image": image_name,
-            "object": index,
-            "class_id": ann.class_id,
-            "class_name": ann.class_name,
-            "type": annotation_type(ann),
-            "area_px": ann.pixel_area(image_width or None, image_height or None),
-            "area_source": "mask" if ann.mask_area is not None else "outline",
-            "width_px": round(width, 2),
-            "height_px": round(height, 2),
-        })
-    return rows
-
-
-def write_measurements_csv(path: str, rows: List[dict]):
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    # utf-8-sig so Excel shows non-ASCII file names correctly
-    with open(path, "w", newline="", encoding="utf-8-sig") as f:
-        writer = csv.DictWriter(f, fieldnames=MEASUREMENT_COLUMNS)
-        writer.writeheader()
-        writer.writerows(rows)
-
-
 def save_image(image: np.ndarray, path: str) -> bool:
     """Write an image (format from the extension), unicode-path safe."""
     data = encode_image(image, path)
@@ -285,11 +235,13 @@ def render(image: np.ndarray, annotations, style: PlotStyle = PlotStyle(),
 
     if style.show_dimensions:
         for ann, _, _ in shapes:
-            _draw_dimensions(canvas, ann, thickness, font_scale * 0.85, font_thickness, placed)
+            _draw_dimensions(canvas, ann, style, thickness, font_scale * 0.85, font_thickness, placed)
 
     if style.show_labels:
         for ann, pts, bgr in shapes:
             text = ann.class_name or str(ann.class_id)
+            if ann.track_id is not None:
+                text += f" #{ann.track_id}"
             if ann.confidence is not None:
                 text += f" {ann.confidence:.2f}"
             _draw_label(canvas, text, pts, bgr, font_scale, font_thickness, placed)
@@ -297,16 +249,15 @@ def render(image: np.ndarray, annotations, style: PlotStyle = PlotStyle(),
     return canvas
 
 
-def _dimension_line(canvas: np.ndarray, p1, p2, thickness: int, cap: int, vertical: bool):
+def _dimension_line(canvas: np.ndarray, p1, p2, thickness: int, cap: int):
     """White measuring line with end caps, on a dark outline so it shows on any image."""
-    p1 = tuple(int(round(v)) for v in p1)
-    p2 = tuple(int(round(v)) for v in p2)
-    if vertical:
-        caps = [((p[0] - cap, p[1]), (p[0] + cap, p[1])) for p in (p1, p2)]
-    else:
-        caps = [((p[0], p[1] - cap), (p[0], p[1] + cap)) for p in (p1, p2)]
+    d = np.array(p2, dtype=float) - np.array(p1, dtype=float)
+    norm = np.hypot(*d) or 1.0
+    n = np.array([-d[1], d[0]]) / norm * cap  # Perpendicular, cap long
+    as_int = lambda p: tuple(int(round(v)) for v in p)
+    caps = [(as_int(np.array(p) - n), as_int(np.array(p) + n)) for p in (p1, p2)]
     for color, width in (((0, 0, 0), thickness + 2), ((255, 255, 255), thickness)):
-        cv2.line(canvas, p1, p2, color, width, cv2.LINE_AA)
+        cv2.line(canvas, as_int(p1), as_int(p2), color, width, cv2.LINE_AA)
         for a, b in caps:
             cv2.line(canvas, a, b, color, width, cv2.LINE_AA)
 
@@ -330,29 +281,50 @@ def _text_tag(canvas: np.ndarray, text: str, x: int, y: int, font_scale: float, 
                 (255, 255, 255), thickness, cv2.LINE_AA)
 
 
-def _draw_dimensions(canvas: np.ndarray, ann, thickness: int, font_scale: float,
+def _draw_dimensions(canvas: np.ndarray, ann, style: PlotStyle, thickness: int, font_scale: float,
                      font_thickness: int, placed: List[Tuple[int, int, int, int]]):
     """
-    Horizontal line across the object's width and vertical line across its
-    height, crossing at the center of its extent, each with its length in px.
+    Two measuring lines crossing at the object's center, each labelled with
+    its length: width/height along the image axes, or length/breadth along
+    the object's own axes (style.dimension_mode).
     """
+    cap = 3 * thickness + 3
+    gap = cap + 2
+    tag_h = _tag_height(font_scale, font_thickness)
+    fmt = lambda px: format_length(px, style.mm_per_pixel)
+
+    if style.dimension_mode == DIMENSIONS_OBJECT:
+        length, breadth, angle, (cx, cy) = oriented_dimensions(ann)
+        theta = math.radians(angle)
+        u = np.array([math.cos(theta), -math.sin(theta)])  # Long axis (screen y points down)
+        v = np.array([math.sin(theta), math.cos(theta)])  # Short axis
+        c = np.array([cx, cy])
+        a1, a2 = c - u * length / 2, c + u * length / 2
+        b1, b2 = c - v * breadth / 2, c + v * breadth / 2
+        _dimension_line(canvas, a1, a2, thickness, cap)
+        _dimension_line(canvas, b1, b2, thickness, cap)
+        end_a = max((a1, a2), key=lambda p: p[0])  # Tag at the right-hand end of each line
+        end_b = max((b1, b2), key=lambda p: p[0])
+        _text_tag(canvas, f"L {fmt(length)}", int(end_a[0] + gap), int(end_a[1] - tag_h / 2),
+                  font_scale, font_thickness, placed)
+        _text_tag(canvas, f"B {fmt(breadth)}", int(end_b[0] + gap), int(end_b[1] - tag_h / 2),
+                  font_scale, font_thickness, placed)
+        return
+
     points = ann.outline()
     xs = [p[0] for p in points]
     ys = [p[1] for p in points]
     x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
     cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
-    width, height = x1 - x0, y1 - y0
-    cap = 3 * thickness + 3
 
-    _dimension_line(canvas, (x0, cy), (x1, cy), thickness, cap, vertical=False)
-    _dimension_line(canvas, (cx, y0), (cx, y1), thickness, cap, vertical=True)
+    _dimension_line(canvas, (x0, cy), (x1, cy), thickness, cap)
+    _dimension_line(canvas, (cx, y0), (cx, y1), thickness, cap)
 
-    gap = cap + 2
     # Width just above the horizontal line, right of the crossing;
     # height right of the vertical line, near its top end
-    _text_tag(canvas, f"W {width:.0f} px", int(cx + gap), int(cy - gap) - _tag_height(font_scale, font_thickness),
+    _text_tag(canvas, f"W {fmt(x1 - x0)}", int(cx + gap), int(cy - gap) - tag_h,
               font_scale, font_thickness, placed)
-    _text_tag(canvas, f"H {height:.0f} px", int(cx + gap), int(y0 + gap),
+    _text_tag(canvas, f"H {fmt(y1 - y0)}", int(cx + gap), int(y0 + gap),
               font_scale, font_thickness, placed)
 
 

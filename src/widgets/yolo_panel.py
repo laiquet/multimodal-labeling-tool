@@ -201,6 +201,10 @@ class YoloPanel(QWidget):
         self._settings = settings
         self._load_settings()
     
+    def set_weights_path(self, path: str):
+        """Use these weights for prediction (e.g. a model just trained in the app)."""
+        self._weights_edit.setText(path)
+
     def set_predicting(self, predicting: bool):
         """Update UI based on prediction state."""
         self._predict_btn.setEnabled(not predicting)

@@ -7,9 +7,13 @@ from pathlib import Path
 from typing import List, Tuple, Optional, Dict
 from dataclasses import dataclass
 import hashlib
+import os
 import cv2
 import shutil
 import threading
+
+# Detected SAM 2 variants and (when linking fails) checkpoint copies, reused across runs
+_SAM2_CACHE_DIR = Path.home() / ".cache" / "image-annotator" / "sam2"
 
 try:
     import torch
@@ -67,6 +71,15 @@ SAM2_CONFIG_MAP = {
 }
 
 
+def contour_to_points(contour: np.ndarray) -> List[Tuple[float, float]]:
+    """
+    OpenCV contour (pixel indices) -> image coordinates. Pixel (i, j) covers
+    [i, i+1) x [j, j+1) on the canvas, so its center is (i + 0.5, j + 0.5);
+    the outline runs through the centers of the mask's edge pixels.
+    """
+    return [(float(p[0][0]) + 0.5, float(p[0][1]) + 0.5) for p in contour]
+
+
 def contour_pixel_area(binary_mask: np.ndarray, contour: np.ndarray) -> int:
     """Count the mask pixels inside one outer contour (holes in the mask excluded)."""
     x, y, w, h = cv2.boundingRect(contour)
@@ -104,7 +117,7 @@ def mask_to_polygons_with_area(mask: np.ndarray, settings) -> List[Tuple[List[Tu
             simplified = cv2.approxPolyDP(contour, epsilon, True)
 
         if len(simplified) >= 3:
-            points = [(float(p[0][0]), float(p[0][1])) for p in simplified]
+            points = contour_to_points(simplified)
             results.append((points, contour_pixel_area(binary_mask, contour)))
 
     return results
@@ -327,21 +340,30 @@ class SamService:
             # Direct load
             return self._try_ultralytics_load(checkpoint_path, device)
         
-        # Filename not recognized — detect variant and use symlink
-        variant_name = self._detect_sam2_variant_from_weights(checkpoint_path)
+        # Filename not recognized — detect variant and load through a link with a recognized name
+        weights_hash = self._compute_weights_hash(checkpoint_path)
+        variant_name = self._cached_variant(weights_hash, checkpoint_path)
         print(f"Detected SAM 2 variant: {variant_name}")
-        
-        # Create temporary symlink with the recognized name
+
+        # Symlinks need admin rights on Windows; hard links don't (same drive only).
+        # Last resort: one copy in the cache, reused on later loads.
         tmp_dir = Path(tempfile.mkdtemp(prefix="sam2_"))
         symlink_path = tmp_dir / variant_name
-        
+
         try:
             try:
                 symlink_path.symlink_to(checkpoint_path.resolve())
-            except OSError as e:
-                print(f"Symlink failed, copying checkpoint instead: {e}")
-                shutil.copy2(checkpoint_path.resolve(), symlink_path)
-            
+            except OSError:
+                try:
+                    os.link(checkpoint_path.resolve(), symlink_path)
+                except OSError:
+                    cached = _SAM2_CACHE_DIR / weights_hash / variant_name
+                    if not cached.exists():
+                        print(f"Copying checkpoint to cache (once): {cached}")
+                        cached.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(checkpoint_path.resolve(), cached)
+                    return self._try_ultralytics_load(cached, device)
+
             return self._try_ultralytics_load(symlink_path, device)
         finally:
             # Clean up symlink and temp dir
@@ -416,6 +438,23 @@ class SamService:
         print(f"{'SAM 3' if self._is_sam3 else 'SAM 2'} model loaded via ultralytics on {device}")
         return True
     
+    def _cached_variant(self, weights_hash: str, checkpoint_path: Path) -> str:
+        """Variant name for a checkpoint; detection reads the whole file, so remember it."""
+        record = _SAM2_CACHE_DIR / f"{weights_hash}.variant"
+        try:
+            name = record.read_text(encoding="utf-8").strip()
+            if name:
+                return name
+        except OSError:
+            pass
+        name = self._detect_sam2_variant_from_weights(checkpoint_path)
+        try:
+            record.parent.mkdir(parents=True, exist_ok=True)
+            record.write_text(name, encoding="utf-8")
+        except OSError:
+            pass
+        return name
+
     def _detect_sam2_variant_from_weights(self, checkpoint_path: Path) -> str:
         """Detect SAM 2 variant by inspecting checkpoint parameter count."""
         try:

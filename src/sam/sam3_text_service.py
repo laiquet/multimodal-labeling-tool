@@ -144,16 +144,21 @@ class Sam3TextService:
             - boxes: np.ndarray of shape (N, 4) with bounding boxes
             - labels: List of text labels corresponding to each mask
         """
+        masks, boxes, labels, _ = self.predict_text_scored(text_prompts)
+        return masks, boxes, labels
+
+    def predict_text_scored(self, text_prompts: List[str]):
+        """Like predict_text, plus each mask's confidence score (or None)."""
         if not self.is_loaded:
-            return None, None, None
-        
+            return None, None, None, None
+
         if not self._current_image_path:
             print("No image set. Call set_image() first.")
-            return None, None, None
-        
+            return None, None, None, None
+
         if not text_prompts:
-            return None, None, None
-        
+            return None, None, None, None
+
         try:
             # Update confidence in predictor args in case it changed since load
             self._predictor.args.conf = self.settings.confidence
@@ -162,21 +167,24 @@ class Sam3TextService:
             results = self._predictor(text=text_prompts)
             
             if not results or len(results) == 0:
-                return None, None, None
-            
+                return None, None, None, None
+
             result = results[0]
-            
+
             # Extract masks and boxes
             masks = None
             boxes = None
+            scores = None
             labels = []
-            
+
             if hasattr(result, 'masks') and result.masks is not None:
                 masks = result.masks.data.cpu().numpy()
-            
+
             if hasattr(result, 'boxes') and result.boxes is not None:
                 boxes = result.boxes.xyxy.cpu().numpy()
-            
+                if hasattr(result.boxes, 'conf') and result.boxes.conf is not None:
+                    scores = result.boxes.conf.cpu().numpy()
+
             # Generate labels for each mask based on prompts
             # SAM3 returns masks for all instances of each concept
             if masks is not None:
@@ -193,14 +201,14 @@ class Sam3TextService:
                         labels = [text_prompts[min(i, len(text_prompts)-1)] for i in cls_indices]
                     else:
                         labels = [text_prompts[0]] * num_masks
-            
-            return masks, boxes, labels
-            
+
+            return masks, boxes, labels, scores
+
         except Exception as e:
             import traceback
             print(f"SAM3 text prediction failed: {e}")
             traceback.print_exc()
-            return None, None, None
+            return None, None, None, None
     
     def mask_to_polygons(self, mask: np.ndarray) -> List[List[Tuple[float, float]]]:
         """

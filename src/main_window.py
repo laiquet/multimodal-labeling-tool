@@ -15,9 +15,10 @@ from typing import Optional
 
 from .canvas import CanvasView, CanvasScene
 from .tools import (
-    BaseTool, ToolType, SelectTool, PanTool, 
-    PolygonTool, SmartPolygonTool, BBoxTool, OBBTool, AlignTool
+    BaseTool, ToolType, SelectTool, PanTool,
+    PolygonTool, SmartPolygonTool, BBoxTool, OBBTool, AlignTool, BrushTool, CalibrateTool
 )
+from .main_window_features import FeaturesMixin
 from .widgets import ClassPanel, AnnotationPanel, PropertiesPanel
 from .widgets.sam_settings_dialog import SamSettingsDialog
 from .widgets.yolo_panel import YoloPanel
@@ -45,7 +46,7 @@ from .commands import (
 )
 
 
-class MainWindow(QMainWindow):
+class MainWindow(FeaturesMixin, QMainWindow):
     """
     Main application window.
     """
@@ -102,8 +103,10 @@ class MainWindow(QMainWindow):
         
         # Connect signals
         self._connect_signals()
-        
+        self._connect_feature_signals()
+
         # Restore state
+        self._restore_feature_state()
         self._restore_state()
         
         # Set default tool
@@ -128,6 +131,8 @@ class MainWindow(QMainWindow):
             ToolType.BBOX: BBoxTool(self),
             ToolType.OBB: OBBTool(self),
             ToolType.ALIGN: AlignTool(self),
+            ToolType.BRUSH: BrushTool(self),
+            ToolType.CALIBRATE: CalibrateTool(self),
         }
         
         for tool in self._tools.values():
@@ -164,6 +169,7 @@ class MainWindow(QMainWindow):
         save_action = file_menu.addAction("Save Work")
         save_action.setShortcut(QKeySequence.Save)
         save_action.triggered.connect(self._save_project)
+        self._file_menu, self._file_save_action = file_menu, save_action
         
         save_as_action = file_menu.addAction("Save Work As...")
         save_as_action.setShortcut(QKeySequence("Ctrl+Shift+S"))
@@ -173,7 +179,8 @@ class MainWindow(QMainWindow):
         
         # Export submenu
         export_menu = file_menu.addMenu("Export")
-        
+        self._export_menu = export_menu
+
         export_yolo_det = export_menu.addAction("YOLO Detection...")
         export_yolo_det.triggered.connect(self._export_yolo_detection)
         
@@ -206,7 +213,8 @@ class MainWindow(QMainWindow):
         
         # Edit menu
         edit_menu = menubar.addMenu("&Edit")
-        
+        self._edit_menu = edit_menu
+
         undo_action = self._undo_stack.createUndoAction(self, "Undo")
         undo_action.setShortcut(QKeySequence.Undo)
         edit_menu.addAction(undo_action)
@@ -225,9 +233,10 @@ class MainWindow(QMainWindow):
         delete_all_action.setShortcut("Ctrl+Shift+Delete")
         delete_all_action.triggered.connect(self._delete_all_annotations)
         
-        # View menu
+        # View menu (dock panel toggles are added in _setup_dock_widgets)
         view_menu = menubar.addMenu("&View")
-        
+        self._view_menu = view_menu
+
         fit_action = view_menu.addAction("Fit in View")
         fit_action.setShortcut("F")
         fit_action.triggered.connect(self._canvas.fit_in_view)
@@ -276,12 +285,14 @@ class MainWindow(QMainWindow):
         
         # Data menu
         data_menu = menubar.addMenu("&Data")
-        
+        self._data_menu = data_menu
+
         data_gen_action = data_menu.addAction("Data Generation...")
         data_gen_action.triggered.connect(self._show_data_generator)
 
         # Plot menu
         plot_menu = menubar.addMenu("&Plot")
+        self._plot_menu = plot_menu
 
         plot_action = plot_menu.addAction("Plot Labeled Images...")
         plot_action.setShortcut("Ctrl+Shift+P")
@@ -289,10 +300,14 @@ class MainWindow(QMainWindow):
 
         # SAM menu
         sam_menu = menubar.addMenu("&SAM")
-        
+        self._sam_menu = sam_menu
+
         sam_settings_action = sam_menu.addAction("SAM Settings...")
         sam_settings_action.triggered.connect(self._show_sam_settings)
-    
+
+        # Review, Measure and the other added entries
+        self._setup_feature_menus()
+
     def _setup_toolbar(self):
         """Setup the left toolbar."""
         toolbar = QToolBar("Tools")
@@ -310,6 +325,7 @@ class MainWindow(QMainWindow):
             (ToolType.BBOX, "BBox", "B"),
             (ToolType.OBB, "OBB", "O"),
             (ToolType.ALIGN, "Align", "L"),
+            (ToolType.BRUSH, "Brush", "E"),
         ]
         
         self._tool_actions = {}
@@ -400,14 +416,18 @@ class MainWindow(QMainWindow):
         self.tabifyDockWidget(self._yolo_dock, self._sam3_dock)
         self._annotation_dock.raise_()
         
-        # Add View menu to toggle dock visibility
-        view_menu = self.menuBar().addMenu("&View")
+        # Dock visibility toggles go in the existing View menu
+        view_menu = self._view_menu
+        view_menu.addSeparator()
         view_menu.addAction(self._class_dock.toggleViewAction())
         view_menu.addAction(self._annotation_dock.toggleViewAction())
         view_menu.addAction(self._properties_dock.toggleViewAction())
         view_menu.addAction(self._yolo_dock.toggleViewAction())
         view_menu.addAction(self._sam3_dock.toggleViewAction())
-    
+
+        # Images list with review status (left side)
+        self._setup_images_dock(dock_features)
+
     def _setup_status_bar(self):
         """Setup status bar."""
         self._status_bar = QStatusBar()
@@ -550,6 +570,8 @@ class MainWindow(QMainWindow):
         # Load the SAM3 point/box model up front so the first click is fast
         if tool_type == ToolType.SAM3_INTERACTIVE:
             self._ensure_sam3_interactive_loaded()
+        elif tool_type == ToolType.BRUSH:
+            self._tools[ToolType.BRUSH].set_target(self._selected_annotation())
     
     # Project handling
     def _new_project(self):
@@ -612,6 +634,7 @@ class MainWindow(QMainWindow):
                 self._load_current_image()
             self._update_ui()
             self._start_autosave()
+            self._remember_recent(file_path)
         else:
             QMessageBox.warning(
                 self, "Error",
@@ -653,6 +676,7 @@ class MainWindow(QMainWindow):
                 self._update_save_state(clean=True)
                 self._update_status("Project saved")
                 self._update_title()
+                self._remember_recent(self._project_file_path)
             return
         
         # Otherwise prompt for location
@@ -681,6 +705,7 @@ class MainWindow(QMainWindow):
             self._update_save_state(clean=True)
             self._update_status("Project saved")
             self._update_title()
+            self._remember_recent(file_path)
     
     def _autosave(self):
         """Autosave project."""
@@ -750,6 +775,7 @@ class MainWindow(QMainWindow):
             self._canvas.fit_in_view()
             self._update_image_label()
             self._annotation_panel.set_annotations(image.annotations)
+            self._on_image_loaded_features()
     
     def _next_image(self):
         """Go to next image."""
@@ -1009,10 +1035,11 @@ class MainWindow(QMainWindow):
         # Don't call self._scene.select_annotation - it already did the selection
         # Just update other panels
         self._annotation_panel.select_annotation(ann_id)
-        
+
         if self._project and self._project.current_image:
             ann = self._project.current_image.get_annotation(ann_id)
             self._properties_panel.set_annotation(ann)
+            self._on_selection_changed_features(ann)
             
             # Highlight corresponding class in the class panel
             if ann:
@@ -1026,10 +1053,11 @@ class MainWindow(QMainWindow):
         
         # Tell scene to update visual selection (deselect previous, select new)
         self._scene.select_annotation(ann_id)
-        
+
         if self._project and self._project.current_image:
             ann = self._project.current_image.get_annotation(ann_id)
             self._properties_panel.set_annotation(ann)
+            self._on_selection_changed_features(ann)
             
             # Highlight corresponding class in the class panel
             if ann:
@@ -1052,6 +1080,11 @@ class MainWindow(QMainWindow):
         """Handle vertex move from canvas."""
         if self._project and self._project.current_image:
             ann = self._project.current_image.get_annotation(ann_id)
+            # Handles are also repositioned programmatically (e.g. after undo);
+            # a "move" to where the corner already is changes nothing
+            corners = self._scene._get_annotation_corner_points(ann) if ann else []
+            if 0 <= vertex_idx < len(corners) and tuple(corners[vertex_idx]) == (x, y):
+                return
             if ann and isinstance(ann, PolygonAnnotation):
                 if 0 <= vertex_idx < len(ann.points):
                     ann.points[vertex_idx] = (x, y)
@@ -1109,6 +1142,7 @@ class MainWindow(QMainWindow):
         
         ann = self._project.current_image.get_annotation(ann_id)
         if ann and isinstance(ann, PolygonAnnotation):
+            before = self._geometry_snapshot(ann)
             # Insert new vertex
             ann.points.insert(insert_idx, (x, y))
             ann.touch()
@@ -1120,6 +1154,7 @@ class MainWindow(QMainWindow):
             self._project.current_image.dirty = True
             self._update_save_state(clean=False)
             self._shape_edited(ann)
+            self._record_geometry_edit(ann, before, "Add vertex")
             print(f"[MainWindow] Added vertex at index {insert_idx}")
     
     def _on_vertex_removed(self, ann_id: str, vertex_idx: int):
@@ -1135,6 +1170,7 @@ class MainWindow(QMainWindow):
                 return
             
             if 0 <= vertex_idx < len(ann.points):
+                before = self._geometry_snapshot(ann)
                 # Remove vertex
                 ann.points.pop(vertex_idx)
                 ann.touch()
@@ -1146,6 +1182,7 @@ class MainWindow(QMainWindow):
                 self._project.current_image.dirty = True
                 self._update_save_state(clean=False)
                 self._shape_edited(ann)
+                self._record_geometry_edit(ann, before, "Remove vertex")
                 print(f"[MainWindow] Removed vertex at index {vertex_idx}")
     
     def _delete_selected(self):
@@ -2062,6 +2099,7 @@ class MainWindow(QMainWindow):
             if self._project.classes:
                 cls = self._project.classes[0]
                 self._on_class_selected(cls.id, cls.name, cls.color)
+        self._on_project_changed_features()
     
     def _update_title(self):
         """Update window title with project name."""
@@ -2090,6 +2128,7 @@ class MainWindow(QMainWindow):
         else:
             self._save_label.setStyleSheet("color: orange;")
             self._save_label.setToolTip("Unsaved changes")
+            self._schedule_images_refresh()  # Labels changed: statuses may have too
     
     def _update_status(self, message: str):
         """Update status bar message."""
@@ -2265,42 +2304,25 @@ class MainWindow(QMainWindow):
         
         image = self._project.current_image
         
-        if action == "accept_proposal":
-            ann_id = args[0]
-            ann = image.get_annotation(ann_id)
+        if action in ("accept_proposal", "unaccept_proposal"):
+            ann = image.get_annotation(args[0])
             if ann:
-                ann.label_status = LabelStatus.ACCEPTED
-                # Update visual
-                if isinstance(ann, PolygonAnnotation):
-                    self._scene.update_polygon(ann)
-                else:
-                    self._scene.update_bbox(ann)
-        
-        elif action == "unaccept_proposal":
-            ann_id = args[0]
-            ann = image.get_annotation(ann_id)
-            if ann:
-                ann.label_status = LabelStatus.PROPOSED
-                if isinstance(ann, PolygonAnnotation):
-                    self._scene.update_polygon(ann)
-                else:
-                    self._scene.update_bbox(ann)
-        
+                ann.label_status = (LabelStatus.ACCEPTED if action == "accept_proposal"
+                                    else LabelStatus.PROPOSED)
+                image.dirty = True
+                # Re-add so the item switches between the dashed proposal and solid label style
+                self._scene_remove(ann)
+                self._scene_add(ann)
+
         elif action == "reject_proposal":
             ann = args[0]
             image.remove_annotation(ann.id)
-            if isinstance(ann, PolygonAnnotation):
-                self._scene.remove_polygon(ann.id)
-            else:
-                self._scene.remove_bbox(ann.id)
-        
+            self._scene_remove(ann)
+
         elif action == "restore_proposal":
             ann = args[0]
             image.add_annotation(ann)
-            if isinstance(ann, PolygonAnnotation):
-                self._scene.add_polygon(ann)
-            else:
-                self._scene.add_bbox(ann)
+            self._scene_add(ann)
         
         self._annotation_panel.set_annotations(image.annotations)
         self._update_save_state(clean=False)

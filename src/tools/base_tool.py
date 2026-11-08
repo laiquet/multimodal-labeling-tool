@@ -18,6 +18,8 @@ class ToolType(Enum):
     BBOX = auto()
     OBB = auto()
     ALIGN = auto()
+    BRUSH = auto()
+    CALIBRATE = auto()
 
 
 class BaseTool(QObject):

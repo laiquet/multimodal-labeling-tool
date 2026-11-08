@@ -21,6 +21,8 @@ class CanvasScene(QGraphicsScene):
     annotation_selected = Signal(str)  # annotation_id
     annotation_deselected = Signal()
     vertex_moved = Signal(str, int, float, float)  # ann_id, vertex_idx, x, y
+    vertex_drag_started = Signal(str)  # ann_id (before the first move)
+    vertex_drag_finished = Signal(str)  # ann_id
     annotation_hovered = Signal(str)  # annotation_id
     
     def __init__(self, parent=None):
@@ -302,6 +304,12 @@ class CanvasScene(QGraphicsScene):
     def on_vertex_moved(self, annotation_id: str, vertex_index: int, x: float, y: float):
         """Called when a vertex handle is moved."""
         self.vertex_moved.emit(annotation_id, vertex_index, x, y)
+
+    def on_vertex_drag_started(self, annotation_id: str):
+        self.vertex_drag_started.emit(annotation_id)
+
+    def on_vertex_drag_finished(self, annotation_id: str):
+        self.vertex_drag_finished.emit(annotation_id)
     
     def get_annotation_at(self, scene_pos: QPointF) -> Optional[str]:
         """Find annotation at scene position."""

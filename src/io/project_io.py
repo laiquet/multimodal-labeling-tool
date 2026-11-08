@@ -11,7 +11,7 @@ from datetime import datetime
 
 from ..models import (
     Project, ImageEntry, PolygonAnnotation, BBoxAnnotation, OBBAnnotation,
-    ClassDefinition, AnnotationSource
+    ClassDefinition, AnnotationSource, LabelStatus
 )
 
 
@@ -251,6 +251,7 @@ class ProjectIO:
                 "sam_simplification_epsilon": project.sam_simplification_epsilon,
                 "sam_max_vertices": project.sam_max_vertices,
                 "sam_top_k_candidates": project.sam_top_k_candidates,
+                "mm_per_pixel": project.mm_per_pixel,
             }
         }
     
@@ -282,7 +283,8 @@ class ProjectIO:
         project.sam_simplification_epsilon = settings.get("sam_simplification_epsilon", 2.0)
         project.sam_max_vertices = settings.get("sam_max_vertices", 100)
         project.sam_top_k_candidates = settings.get("sam_top_k_candidates", 3)
-        
+        project.mm_per_pixel = settings.get("mm_per_pixel", 0.0) or 0.0
+
         return project
     
     @classmethod
@@ -351,6 +353,10 @@ class ProjectIO:
             "confidence": ann.confidence,
             "notes": ann.notes,
             "mask_area": ann.mask_area,
+            "track_id": ann.track_id,
+            # Proposals must stay proposals after a reload, or they'd become labels unreviewed
+            "label_status": ann.label_status.value,
+            "model_name": ann.model_name,
         }
         
         if isinstance(ann, PolygonAnnotation):
@@ -386,6 +392,9 @@ class ProjectIO:
                 confidence=data.get("confidence"),
                 notes=data.get("notes", ""),
                 mask_area=data.get("mask_area"),
+                track_id=data.get("track_id"),
+                label_status=LabelStatus(data.get("label_status", "accepted")),
+                model_name=data.get("model_name", ""),
                 points=[tuple(p) for p in data["points"]],
             )
         elif data.get("type") == "obb":
@@ -402,6 +411,9 @@ class ProjectIO:
                 confidence=data.get("confidence"),
                 notes=data.get("notes", ""),
                 mask_area=data.get("mask_area"),
+                track_id=data.get("track_id"),
+                label_status=LabelStatus(data.get("label_status", "accepted")),
+                model_name=data.get("model_name", ""),
                 points=[tuple(p) for p in data["points"]],
             )
         else:
@@ -418,6 +430,9 @@ class ProjectIO:
                 confidence=data.get("confidence"),
                 notes=data.get("notes", ""),
                 mask_area=data.get("mask_area"),
+                track_id=data.get("track_id"),
+                label_status=LabelStatus(data.get("label_status", "accepted")),
+                model_name=data.get("model_name", ""),
                 x=data["x"],
                 y=data["y"],
                 width=data["width"],

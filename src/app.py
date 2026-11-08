@@ -25,14 +25,23 @@ def setup_application() -> QApplication:
     # Set default font
     font = QFont("Segoe UI", 10)
     app.setFont(font)
-    
-    # Apply dark style
+
+    # Dark by default; View → Dark Mode switches (and remembers) the theme
+    apply_theme(app, dark=True)
+
+    return app
+
+
+def apply_theme(app: QApplication, dark: bool):
+    """Fusion style with the dark palette, or Fusion's standard light palette."""
     app.setStyle("Fusion")
-    
-    # Dark palette
+    app.setPalette(dark_palette() if dark else app.style().standardPalette())
+
+
+def dark_palette():
     from PySide6.QtGui import QPalette, QColor
     palette = QPalette()
-    
+
     # Base colors
     palette.setColor(QPalette.Window, QColor(53, 53, 53))
     palette.setColor(QPalette.WindowText, QColor(255, 255, 255))
@@ -54,10 +63,9 @@ def setup_application() -> QApplication:
     palette.setColor(QPalette.Disabled, QPalette.ButtonText, QColor(127, 127, 127))
     palette.setColor(QPalette.Disabled, QPalette.Highlight, QColor(80, 80, 80))
     palette.setColor(QPalette.Disabled, QPalette.HighlightedText, QColor(127, 127, 127))
-    
-    app.setPalette(palette)
-    
-    return app
+    palette.setColor(QPalette.PlaceholderText, QColor(140, 140, 140))
+
+    return palette
 
 
 def main():

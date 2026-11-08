@@ -27,6 +27,11 @@ class ImageEntry:
         if not self.filename:
             self.filename = Path(self.path).name
     
+    @property
+    def labels(self) -> List[Annotation]:
+        """Accepted annotations: what gets exported. Unreviewed proposals are left out."""
+        return [a for a in self.annotations if not a.is_proposed]
+
     def add_annotation(self, annotation: Annotation):
         self.annotations.append(annotation)
         self.dirty = True
@@ -73,7 +78,10 @@ class Project:
     sam_simplification_epsilon: float = 2.0
     sam_max_vertices: int = 100
     sam_top_k_candidates: int = 3
-    
+
+    # Real-world scale for measurements; 0 = not calibrated (pixels only)
+    mm_per_pixel: float = 0.0
+
     @property
     def current_image(self) -> Optional[ImageEntry]:
         if 0 <= self.current_image_index < len(self.images):

@@ -6,3 +6,5 @@ from .smart_polygon_tool import SmartPolygonTool
 from .bbox_tool import BBoxTool
 from .obb_tool import OBBTool
 from .align_tool import AlignTool
+from .brush_tool import BrushTool
+from .calibrate_tool import CalibrateTool

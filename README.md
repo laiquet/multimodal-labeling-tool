@@ -16,6 +16,9 @@ A professional desktop image annotation tool built with PySide6, featuring manua
 - **Smart (SAM 3)** (Shift+S) — The same point/box workflow, powered by SAM3
 - **BBox Tool** (B) — Create bounding box annotations
 - **OBB Tool** (O) — Create oriented bounding box annotations
+- **Brush** (E) — Paint into or erase from a polygon's mask to fix SAM results; the outline is retraced after each stroke
+- **Convert shapes** — Turn a selected mask into a box or oriented box (or a box into a polygon) via **Edit → Convert Selected Shape**
+- **Copy labels from the previous image** (Ctrl+Shift+V) — for image series that barely change
 
 ### SAM2 Integration (Point/Box Prompts)
 - Automatic SAM model type detection (vit_h, vit_l, vit_b)
@@ -42,6 +45,27 @@ A professional desktop image annotation tool built with PySide6, featuring manua
 - Accept/reject individual or all proposals (with undo/redo support)
 - Automatic class mapping from model classes to project classes by name
 
+### Batch Auto-Labelling and Review
+- **Data → Batch Auto-Label** runs YOLO or SAM 3 text prompts over all images (or only unlabelled ones, or from the current image on) in the background; results are proposals, never accepted automatically
+- **Review → Accept Proposals & Next** (Y) / **Reject Proposals & Next** (N) mark the image reviewed and jump to the next one
+- **Images panel** — every image with its status (○ to do, ◐ proposals, ● labelled, ✔ reviewed), filters, file-name search and a review progress bar
+- **Active learning** — sort the Images panel by *Least confident first* so the images where the model is least sure get reviewed first
+- **SAM → Propagate Selected Shape to Next Images** follows an object through an image sequence with SAM (each frame is prompted with the box from the previous one) and gives it the same object ID
+
+### Quality and Review Tools
+- **Review → Check Labels** — empty images, tiny / degenerate / duplicate shapes, shapes outside the image, unknown and rare classes, unreviewed proposals; double-click to jump to a problem
+- **Review → Compare Annotators** — agreement between two label sets (precision, recall, F1, mean IoU, class disagreements per image), exportable to CSV
+- **Data → Dataset Statistics** — objects per class and type, object sizes, objects per image (charts can be saved)
+- **Undo for vertex edits** — moving, adding and removing vertices and brush strokes can be undone (Ctrl+Z)
+
+### Measurement
+- **Real-world units** — **Measure → Calibrate Scale**: drag along a known distance (e.g. a ruler) and enter its length; or **Measure → Set Scale** (mm per pixel). Saved with the project
+- **Properties panel** shows area, exact pixel area, size along the image axes, length/breadth along the object and its angle, in mm when a scale is set
+- **Object IDs** — **Edit → Link Object IDs from Previous Image** (Ctrl+Shift+L) gives the same object (e.g. one fish) the same ID across images; editable in the Properties panel
+
+### Training
+- **Data → Train YOLO** — exports a train/val/test split of the accepted labels, trains an Ultralytics YOLO model (segmentation, detection or oriented boxes) in a separate process with a live log, and hands the trained model to the YOLO panel for the next round of auto-labelling
+
 ### Vertex Editing (All Annotation Types)
 - **Polygons** — Drag vertices to reshape, double-click edge to add vertex, right-click vertex to remove (min 3 vertices enforced)
 - **Bounding Boxes** — Drag corner handles to resize with automatic normalization (width/height always positive)
@@ -52,9 +76,9 @@ A professional desktop image annotation tool built with PySide6, featuring manua
 - Accessible via **Plot → Plot Labeled Images** (Ctrl+Shift+P)
 - Reads YOLO `.txt` (detection, segmentation, OBB) and SAM 2 `.json` labels, or the open project's annotations
 - Class names from `labelmap.txt` / `classes.txt`, adjustable line width and fill opacity
-- Width and height lines (in pixels) drawn across each object's center
+- Size lines across each object's center: width/height along the image axes, or length/breadth along the object; in mm when a scale is set
 - Save the current or all annotated images to a folder (originals are never overwritten)
-- Export a measurements CSV: one row per object with the image file name as id, pixel area, width and height
+- Export a measurements CSV: one row per object with the image file name as id, pixel area, size, length/breadth, angle, perimeter, circularity, object ID, optional mm columns and optional colour/texture (mean RGB, grey level, GLCM)
 
 ### Data Generation
 - Generate spot analysis data from annotated images and YOLO labels
@@ -84,6 +108,8 @@ A professional desktop image annotation tool built with PySide6, featuring manua
 | COCO JSON | ✓ | ✓ |
 | SAM 2 (RLE masks) | ✓ | ✓ |
 
+Exports contain accepted labels only; unreviewed proposals are left out.
+
 #### Import Intelligence
 - **Label auto-discovery** — Automatically searches for matching label files in the same directory, `../labels/`, `./labels/`, or a custom path
 - **Auto-class creation** — Missing class IDs found during import are automatically created as `class_N` definitions
@@ -102,12 +128,13 @@ A professional desktop image annotation tool built with PySide6, featuring manua
 - Default "spot" class with a 15-color palette for auto-assignment
 
 ### UI Features
-- Dark theme with modern aesthetics
+- Dark theme by default; **View → Dark Mode** switches to light (remembered)
+- **File → Recent Projects** reopens the last 10 projects
 - Smooth zoom/pan with cursor-anchored zooming
 - Annotation visibility (👁) and lock (🔒) toggles per annotation
 - **Show All / Hide All** buttons for bulk visibility control
-- Undo/redo support for all operations (create, delete, accept/reject proposals, bulk actions)
-- **Rearrangeable dock panels** — Classes, Annotations, Properties, YOLO, and SAM3 panels; movable, floatable, closable, and nestable
+- Undo/redo support for all operations (create, delete, vertex edits, brush strokes, conversions, object IDs, accept/reject proposals, bulk actions)
+- **Rearrangeable dock panels** — Images, Classes, Annotations, Properties, YOLO, and SAM3 panels; movable, floatable, closable, and nestable
 - Tabbed dock panels with Annotations active by default
 - **Properties panel** — View/edit type, class, source, confidence, area, vertex count, and notes for selected annotations
 - **Annotation notes** — Free-text notes field per annotation
@@ -184,6 +211,20 @@ pip install pandas scikit-image
 python main.py
 ```
 
+### Batch Mode (no window)
+
+```bash
+# Annotated images + measurements CSV (mm columns, colour/texture, size along the object)
+python main.py plot --images data/images --labels data/labels --out plotted --csv measurements.csv \
+                    --mm-per-px 0.05 --dims object --appearance
+
+# Label problems in a project (exit code 1 if there are errors) and dataset statistics
+python main.py check project.json
+python main.py stats project.json
+```
+
+Run `python main.py plot --help` for all options.
+
 ### Quick Start
 
 1. **Open Image Folder**: File → Open Image Folder
@@ -225,8 +266,25 @@ python main.py
 | `image` | Image file name (the id) |
 | `object` | Object number within the image |
 | `class_id`, `class_name`, `type` | Class and shape type (`polygon`, `bbox`, `obb`) |
+| `track_id` | Object ID (same object across images), if set |
 | `area_px` | Area in pixels: exact mask pixel count for SAM masks (`area_source` = `mask`), otherwise pixels inside the outline (`outline`) |
-| `width_px`, `height_px` | Horizontal and vertical extent of the object in pixels, as drawn on the images |
+| `width_px`, `height_px` | Horizontal and vertical extent of the object in pixels |
+| `length_px`, `breadth_px`, `angle_deg` | Size along the object (tightest rotated rectangle) and the angle of its long side |
+| `perimeter_px`, `circularity` | Outline length and roundness (1 = circle) |
+| `*_mm`, `area_mm2` | The same in millimetres, when a scale is set |
+| `mean_r` … `glcm_correlation` | Colour and texture inside the object, when **Colour & texture in CSV** is ticked |
+
+### Review Workflow
+
+1. **Data → Batch Auto-Label**: pick YOLO (weights from the YOLO panel) or SAM 3 text prompts and which images to label, then **Start**
+2. Click **Review Proposals**: the Images panel shows images with proposals, least confident first
+3. On each image fix what's wrong (Brush, vertex edits, delete), then press **Y** to accept the rest and go on, or **N** to reject them; **M** toggles "reviewed" without changing proposals
+4. **Review → Check Labels** before exporting; **Data → Train YOLO** to train on the reviewed labels and use the new model for the next batch
+
+### Measuring in Millimetres
+
+1. **Measure → Calibrate Scale**, drag along something of known length (a ruler, a scale bar) and type its length in mm
+2. The Properties panel, the plot labels and the CSV now show mm as well (the scale is saved with the project)
 
 ### Data Generation
 
@@ -262,6 +320,12 @@ python main.py
 | Delete Selected | Delete |
 | Delete All | Ctrl+Shift+Delete |
 | Plot Labeled Images | Ctrl+Shift+P |
+| Brush | E |
+| Copy Labels from Previous Image | Ctrl+Shift+V |
+| Link Object IDs from Previous Image | Ctrl+Shift+L |
+| Accept Proposals & Next | Y |
+| Reject Proposals & Next | N |
+| Toggle Image Reviewed | M |
 
 ## Tool Guides
 
@@ -291,6 +355,16 @@ python main.py
 | Accept mask | Enter |
 | Cancel | Escape |
 | Auto-accept | Switch to another tool or change image |
+
+### Brush (E)
+
+| Action | How to |
+|--------|--------|
+| Choose the shape to edit | Select it first, or Ctrl+click it |
+| Paint (add to the mask) | Left-drag |
+| Erase | Right-drag |
+| Brush size | [ and ] |
+| Paint a new shape | Escape (stop editing), then left-drag |
 
 ### SAM3 Panel
 
@@ -332,21 +406,34 @@ python main.py
 ### For YOLO (Auto-Labeling)
 - ultralytics
 
-### For Data Generation (Optional)
+### For Data Generation and Measurements
 - pandas
-- scikit-image (for GLCM texture features)
+- scikit-image (GLCM texture features, pixel areas)
+- matplotlib (dataset statistics charts)
+
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest              # fast tests (no models needed)
+python -m pytest -m models    # also the tests that load the checkpoints in weights/
+```
 
 ## Project Structure
 
 ```
 image-annotator/
-├── main.py                 # Entry point
-├── requirements.txt        # Core dependencies
-├── weights/                # Model checkpoints
+├── main.py                 # Entry point (app, or batch mode: plot / check / stats)
+├── requirements.txt        # Dependencies (requirements-dev.txt adds pytest)
+├── tests/                  # Automated tests
+├── weights/                # Model checkpoints (not in the repository)
 │   └── sam3.pt            # SAM3 checkpoint
 └── src/
-    ├── app.py              # Application setup
+    ├── app.py              # Application setup and theme
+    ├── cli.py              # Batch mode
     ├── main_window.py      # Main window (menus, toolbar, signals, state)
+    ├── main_window_features.py # Review, measurement, automation and workflow features
+    ├── training/           # YOLO training runner (separate process)
     ├── canvas/             # Canvas components
     │   ├── canvas_view.py  # Zoom/pan view with tool event forwarding
     │   ├── canvas_scene.py # Scene management, annotation rendering
@@ -362,12 +449,19 @@ image-annotator/
     │   ├── sam3_text_dialog.py     # SAM3 standalone dialog
     │   ├── sam_settings_dialog.py  # SAM2 configuration
     │   └── data_generator_dialog.py # Data generation UI
-    ├── io/                 # Import/Export (YOLO, COCO, SAM2)
+    ├── io/                 # Import/Export (YOLO, COCO, SAM2) and analysis
     │   ├── project_io.py   # Save/load with atomic writes and crash recovery
-    │   └── exporters.py    # Format-specific importers and exporters
+    │   ├── exporters.py    # Format-specific importers and exporters
+    │   ├── label_plotter.py # Drawing labels on images
+    │   ├── measure.py      # Per-object measurements
+    │   ├── shape_ops.py    # Shape conversion, copying, IoU
+    │   ├── tracking.py     # Object IDs across images
+    │   ├── label_checks.py # Label quality checks
+    │   ├── agreement.py    # Annotator comparison
+    │   └── dataset_stats.py # Dataset statistics
     ├── sam/                # SAM2 and SAM3 integration (services + workers)
     ├── yolo/               # YOLO integration (service + worker)
-    ├── workers/            # Background workers (data generation)
+    ├── workers/            # Background workers (data generation, batch prediction)
     └── commands/           # Undo/redo commands for all annotation operations
 ```
 

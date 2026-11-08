@@ -52,7 +52,7 @@ class YOLOExporter:
             
             # Export each image
             for image in project.images:
-                if not image.annotations:
+                if not image.labels:
                     continue
                 
                 label_file = labels_dir / (Path(image.filename).stem + ".txt")
@@ -80,7 +80,7 @@ class YOLOExporter:
             "obb": cls._obb_line,
         }[task]
         lines = []
-        for ann in image.annotations:
+        for ann in image.labels:
             line = builder(ann, image.width, image.height)
             if line:
                 lines.append(line)
@@ -503,7 +503,7 @@ class COCOExporter:
                     "height": image.height,
                 })
                 
-                for ann in image.annotations:
+                for ann in image.labels:
                     coco_ann = {
                         "id": ann_id,
                         "image_id": img_id,
@@ -627,7 +627,7 @@ class SAM2Exporter:
             output_path.mkdir(parents=True, exist_ok=True)
             
             for img_idx, image in enumerate(project.images):
-                if not image.annotations:
+                if not image.labels:
                     continue
                 
                 # Write JSON file for this image
@@ -660,7 +660,7 @@ class SAM2Exporter:
         }
         
         ann_id = 1
-        for ann in image.annotations:
+        for ann in image.labels:
             if isinstance(ann, (PolygonAnnotation, OBBAnnotation)):
                 # Convert polygon to mask then RLE
                 mask = cls._polygon_to_mask(
@@ -852,8 +852,9 @@ class SAM2Exporter:
             # Simplify and convert to points
             epsilon = 0.5
             approx = cv2.approxPolyDP(largest, epsilon, True)
-            
-            points = [(float(p[0][0]), float(p[0][1])) for p in approx]
+
+            # Through pixel centers (pixel i spans [i, i+1) on the canvas)
+            points = [(float(p[0][0]) + 0.5, float(p[0][1]) + 0.5) for p in approx]
             return points
             
         except ImportError:
@@ -862,15 +863,19 @@ class SAM2Exporter:
     
     @classmethod
     def find_label_file(cls, image_path: str, labels_dir: Optional[str] = None) -> Optional[str]:
-        """Find corresponding SAM 2 label file for an image."""
+        """
+        Find corresponding SAM 2 label file for an image: next to it,
+        ../labels/, labels/, then the custom labels_dir.
+        """
         image_path = Path(image_path)
         stem = image_path.stem
-        
-        # Check same directory
-        same_dir_label = image_path.with_suffix('.json')
-        if same_dir_label.exists():
-            return str(same_dir_label)
-        
+
+        for candidate in (image_path.with_suffix('.json'),
+                          image_path.parent.parent / "labels" / (stem + ".json"),
+                          image_path.parent / "labels" / (stem + ".json")):
+            if candidate.exists():
+                return str(candidate)
+
         # Check custom labels_dir
         if labels_dir:
             custom_label = Path(labels_dir) / (stem + ".json")

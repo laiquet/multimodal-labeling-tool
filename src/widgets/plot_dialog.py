@@ -191,16 +191,55 @@ class PlotDialog(QDialog):
         self._labels_check.toggled.connect(self._rerender)
         style_row.addWidget(self._labels_check)
 
-        self._dims_check = QCheckBox("Show width / height")
-        self._dims_check.setChecked(True)
-        self._dims_check.setToolTip("Draw each object's width and height (in pixels) across its center")
-        self._dims_check.toggled.connect(self._rerender)
-        style_row.addWidget(self._dims_check)
         style_row.addStretch()
         hint = QLabel("Scroll to zoom, drag to pan, double-click to fit")
         hint.setStyleSheet("color: #888;")
         style_row.addWidget(hint)
         layout.addLayout(style_row)
+
+        # Measurements
+        measure_row = QHBoxLayout()
+        self._dims_check = QCheckBox("Show size lines:")
+        self._dims_check.setChecked(True)
+        self._dims_check.setToolTip("Draw each object's size across its center")
+        self._dims_check.toggled.connect(self._rerender)
+        measure_row.addWidget(self._dims_check)
+
+        self._dims_mode_combo = QComboBox()
+        self._dims_mode_combo.addItem("Width / height (image axes)", lp.DIMENSIONS_AXIS)
+        self._dims_mode_combo.addItem("Length / breadth (along object)", lp.DIMENSIONS_OBJECT)
+        self._dims_mode_combo.setToolTip(
+            "Image axes: horizontal and vertical extent.\n"
+            "Along object: length and breadth of the tightest rotated rectangle, for tilted objects."
+        )
+        self._dims_mode_combo.currentIndexChanged.connect(self._rerender)
+        measure_row.addWidget(self._dims_mode_combo)
+
+        measure_row.addSpacing(12)
+        measure_row.addWidget(QLabel("Scale:"))
+        self._scale_spin = QDoubleSpinBox()
+        self._scale_spin.setDecimals(5)
+        self._scale_spin.setRange(0.0, 1000.0)
+        self._scale_spin.setSingleStep(0.001)
+        self._scale_spin.setSuffix(" mm/px")
+        self._scale_spin.setSpecialValueText("Pixels only")
+        self._scale_spin.setToolTip(
+            "Millimetres per pixel. Set it to label sizes in mm and add mm columns to the CSV.\n"
+            "Calibrate in the main window with Measure → Calibrate Scale."
+        )
+        if self._project is not None:
+            self._scale_spin.setValue(getattr(self._project, "mm_per_pixel", 0.0) or 0.0)
+        self._scale_spin.valueChanged.connect(self._rerender)
+        measure_row.addWidget(self._scale_spin)
+
+        measure_row.addSpacing(12)
+        self._appearance_check = QCheckBox("Colour && texture in CSV")
+        self._appearance_check.setToolTip(
+            "Add mean colour, grey-level spread and GLCM texture of each object to the CSV (slower)"
+        )
+        measure_row.addWidget(self._appearance_check)
+        measure_row.addStretch()
+        layout.addLayout(measure_row)
 
         # Image list + preview
         splitter = QSplitter(Qt.Horizontal)
@@ -428,6 +467,8 @@ class PlotDialog(QDialog):
             fill_opacity=self._opacity_spin.value(),
             show_labels=self._labels_check.isChecked(),
             show_dimensions=self._dims_check.isChecked(),
+            dimension_mode=self._dims_mode_combo.currentData(),
+            mm_per_pixel=self._scale_spin.value(),
         )
 
     def _render_entry(self, entry: PlotEntry, image: Optional[np.ndarray] = None) -> Optional[np.ndarray]:
@@ -549,11 +590,8 @@ class PlotDialog(QDialog):
         QMessageBox.information(self, "Save", message)
 
     def _export_csv(self):
-        """Write area / width / height of every plotted object; the image file name is the id."""
-        rows = []
-        for entry in self._entries:
-            rows += lp.measure(Path(entry.image_path).name, entry.annotations, entry.width, entry.height)
-        if not rows:
+        """Write the measurements of every plotted object; the image file name is the id."""
+        if not any(lp.is_plotted(a) for e in self._entries for a in e.annotations):
             QMessageBox.information(self, "Export CSV", "There are no objects to measure.")
             return
 
@@ -563,8 +601,23 @@ class PlotDialog(QDialog):
             return
         if not path.lower().endswith(".csv"):
             path += ".csv"
+
+        scale = self._scale_spin.value()
+        appearance = self._appearance_check.isChecked()
+        progress = QProgressDialog("Measuring objects...", "Cancel", 0, len(self._entries), self)
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(400)
+        rows = []
+        for i, entry in enumerate(self._entries):
+            progress.setValue(i)
+            if progress.wasCanceled():
+                return
+            image = read_image(entry.image_path) if appearance and entry.annotations else None
+            rows += lp.measure(Path(entry.image_path).name, entry.annotations, entry.width, entry.height,
+                               mm_per_pixel=scale, image_bgr=image)
+        progress.setValue(len(self._entries))
         try:
-            lp.write_measurements_csv(path, rows)
+            lp.write_measurements_csv(path, rows, lp.columns(scale, appearance))
         except OSError as e:  # e.g. the file is open in Excel
             QMessageBox.warning(self, "Export CSV", f"Could not write:\n{path}\n\n{e}")
             return

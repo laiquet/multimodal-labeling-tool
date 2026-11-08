@@ -78,7 +78,7 @@ def assign_splits(images: Sequence[ImageEntry], ratios: Sequence[int],
 
 def exportable_images(project: Project, include_unlabeled: bool) -> List[ImageEntry]:
     return [img for img in project.images
-            if include_unlabeled or img.annotations]
+            if include_unlabeled or img.labels]
 
 
 def _ensure_size(image: ImageEntry):

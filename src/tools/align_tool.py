@@ -24,8 +24,8 @@ class AlignTool(BaseTool):
 
     MIN_LINE_LENGTH = 5.0  # image pixels
 
-    def __init__(self, parent=None):
-        super().__init__(ToolType.ALIGN, parent)
+    def __init__(self, parent=None, tool_type: ToolType = ToolType.ALIGN):
+        super().__init__(tool_type, parent)
         self._drawing = False
         self._start = QPointF()
         self._line_item: Optional[QGraphicsLineItem] = None

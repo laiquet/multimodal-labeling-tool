@@ -15,4 +15,6 @@ from .undo_commands import (
     AcceptAllProposalsCommand,
     RejectAllProposalsCommand,
     RotateImageCommand,
+    EditGeometryCommand,
+    SetTrackIdsCommand,
 )

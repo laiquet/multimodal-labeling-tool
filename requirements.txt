@@ -13,9 +13,10 @@ numpy>=1.24.0
 opencv-python>=4.8.0
 Pillow>=10.0.0
 
-# Data generator worker
+# Data generation, measurements (texture), dataset statistics charts
 pandas>=2.0.0
 scikit-image>=0.22.0
+matplotlib>=3.7.0
 
 # PyTorch (required for SAM/SAM2/SAM3)
 torch==2.14.1+cu130

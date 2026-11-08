@@ -37,6 +37,8 @@ class Annotation:
     # Exact pixel count of the SAM mask this shape was traced from.
     # None for shapes without a mask, or once the shape is edited.
     mask_area: Optional[int] = None
+    # Identity of the same physical object across images (e.g. one fish); None = not linked
+    track_id: Optional[int] = None
 
     # Proposal tracking
     label_status: LabelStatus = LabelStatus.ACCEPTED

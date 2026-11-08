@@ -71,6 +71,19 @@ class VertexHandle(QGraphicsEllipseItem):
         self.unsetCursor()
         super().hoverLeaveEvent(event)
     
+    def mousePressEvent(self, event):
+        # One undo step per drag: the scene records the shape before it changes
+        scene = self.scene()
+        if event.button() == Qt.LeftButton and scene and hasattr(scene, 'on_vertex_drag_started'):
+            scene.on_vertex_drag_started(self.annotation_id)
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        scene = self.scene()
+        if event.button() == Qt.LeftButton and scene and hasattr(scene, 'on_vertex_drag_finished'):
+            scene.on_vertex_drag_finished(self.annotation_id)
+
     def itemChange(self, change, value):
         """Notify of position changes for live polygon updates."""
         if change == QGraphicsItem.ItemPositionHasChanged:

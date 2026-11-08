@@ -274,6 +274,56 @@ class RejectAllProposalsCommand(QUndoCommand):
             self.update_callback("restore_proposal", ann)
 
 
+class EditGeometryCommand(QUndoCommand):
+    """
+    Undo/redo a change to a shape's geometry (vertex drag, vertex added or
+    removed, brush stroke). The change is already applied when pushed, so the
+    first redo() does nothing.
+    """
+
+    def __init__(self, annotation, before: dict, after: dict, apply_callback: Callable,
+                 text: str = "Edit shape"):
+        super().__init__(text)
+        self.annotation = annotation
+        self.before = before
+        self.after = after
+        self.apply_callback = apply_callback
+        self._applied = True
+
+    def redo(self):
+        if self._applied:
+            self._applied = False
+            return
+        self.apply_callback(self.annotation, self.after)
+
+    def undo(self):
+        self.apply_callback(self.annotation, self.before)
+
+
+class SetTrackIdsCommand(QUndoCommand):
+    """Undo/redo assigning object ids (tracking across images)."""
+
+    def __init__(self, changes: list, apply_callback: Callable, text: str = "Link object ids"):
+        """changes: [(annotation, old_id, new_id)], already applied when pushed."""
+        super().__init__(text)
+        self.changes = changes
+        self.apply_callback = apply_callback
+        self._applied = True
+
+    def redo(self):
+        if self._applied:
+            self._applied = False
+            return
+        for ann, _, new in self.changes:
+            ann.track_id = new
+        self.apply_callback()
+
+    def undo(self):
+        for ann, old, _ in self.changes:
+            ann.track_id = old
+        self.apply_callback()
+
+
 class RotateImageCommand(QUndoCommand):
     """
     Command to rotate an image file on disk and transform its annotations.

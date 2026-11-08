@@ -276,8 +276,8 @@ class YoloService:
             if len(simplified) < 3:
                 return None
             
-            # Convert to point list
-            points = [(float(p[0][0]), float(p[0][1])) for p in simplified]
+            # Convert to point list, through pixel centers (pixel i spans [i, i+1))
+            points = [(float(p[0][0]) + 0.5, float(p[0][1]) + 0.5) for p in simplified]
             return points
             
         except Exception as e:
