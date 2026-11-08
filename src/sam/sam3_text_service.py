@@ -21,7 +21,8 @@ except Exception as e:
 @dataclass
 class Sam3TextSettings:
     """SAM3 text segmentation settings."""
-    checkpoint_path: str = "weights/sam3.pt"
+    # Default: <project>/weights/sam3.pt, independent of the working directory
+    checkpoint_path: str = str(Path(__file__).resolve().parents[2] / "weights" / "sam3.pt")
     device: str = "cuda"
     confidence: float = 0.25
     half: bool = True  # FP16 for faster inference
@@ -29,6 +30,7 @@ class Sam3TextSettings:
     min_area: int = 100
     simplification_epsilon: float = 2.0
     max_vertices: int = 100
+    top_k_candidates: int = 3  # Candidates shown by the Smart (SAM 3) point/box tool
 
 
 class Sam3TextService:
@@ -205,41 +207,12 @@ class Sam3TextService:
         Convert binary mask to polygon(s).
         Handles multiple components and applies simplification.
         """
-        polygons = []
-        
-        # Ensure mask is 2D
-        if len(mask.shape) == 3:
-            mask = mask[0]
-        
-        # Threshold mask
-        binary_mask = (mask > self.settings.mask_threshold).astype(np.uint8) * 255
-        
-        # Find contours
-        contours, hierarchy = cv2.findContours(
-            binary_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-        )
-        
-        for contour in contours:
-            # Filter small contours
-            area = cv2.contourArea(contour)
-            if area < self.settings.min_area:
-                continue
-            
-            # Simplify contour
-            epsilon = self.settings.simplification_epsilon
-            simplified = cv2.approxPolyDP(contour, epsilon, True)
-            
-            # Limit max vertices
-            while len(simplified) > self.settings.max_vertices and epsilon < 20:
-                epsilon *= 1.5
-                simplified = cv2.approxPolyDP(contour, epsilon, True)
-            
-            # Convert to point list
-            if len(simplified) >= 3:
-                points = [(float(p[0][0]), float(p[0][1])) for p in simplified]
-                polygons.append(points)
-        
-        return polygons
+        return [points for points, _ in self.mask_to_polygons_with_area(mask)]
+
+    def mask_to_polygons_with_area(self, mask: np.ndarray) -> List[Tuple[List[Tuple[float, float]], int]]:
+        """Like mask_to_polygons, with each polygon's exact mask pixel count."""
+        from .sam_service import mask_to_polygons_with_area
+        return mask_to_polygons_with_area(mask, self.settings)
     
     def get_device_info(self) -> str:
         """Get current device info string."""

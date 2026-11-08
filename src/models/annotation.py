@@ -34,7 +34,10 @@ class Annotation:
     modified_at: float = field(default_factory=time.time)
     confidence: Optional[float] = None
     notes: str = ""
-    
+    # Exact pixel count of the SAM mask this shape was traced from.
+    # None for shapes without a mask, or once the shape is edited.
+    mask_area: Optional[int] = None
+
     # Proposal tracking
     label_status: LabelStatus = LabelStatus.ACCEPTED
     model_name: str = ""
@@ -53,6 +56,31 @@ class Annotation:
     def touch(self):
         """Update modification timestamp."""
         self.modified_at = time.time()
+
+    def outline(self) -> List[Tuple[float, float]]:
+        """Corner/vertex points of the shape. Overridden by subclasses."""
+        return []
+
+    def pixel_area(self, image_width: Optional[int] = None, image_height: Optional[int] = None) -> int:
+        """Number of image pixels covered by the shape.
+
+        Returns the SAM mask's pixel count when known. Otherwise counts the
+        pixels whose centers lie inside the shape (pixel (i, j) covers
+        [i, i+1) x [j, j+1) in image coordinates), clipped to the image if
+        its size is given.
+        """
+        if self.mask_area is not None:
+            return self.mask_area
+
+        points = self.outline()
+        if len(points) < 3:
+            return 0
+        from skimage.draw import polygon  # lazy: keep models import-light
+        rows = [y - 0.5 for _, y in points]  # pixel-center coordinates
+        cols = [x - 0.5 for x, _ in points]
+        shape = (image_height, image_width) if image_width and image_height else None
+        rr, _ = polygon(rows, cols, shape)
+        return len(rr)
 
 
 @dataclass
@@ -81,7 +109,10 @@ class PolygonAnnotation(Annotation):
             area += self.points[i][0] * self.points[j][1]
             area -= self.points[j][0] * self.points[i][1]
         return abs(area) / 2.0
-    
+
+    def outline(self) -> List[Tuple[float, float]]:
+        return self.points
+
     def get_bounding_box(self) -> Tuple[float, float, float, float]:
         """Return (x, y, width, height) bounding box."""
         if not self.points:
@@ -124,7 +155,15 @@ class BBoxAnnotation(Annotation):
     @property
     def area(self) -> float:
         return self.width * self.height
-    
+
+    def outline(self) -> List[Tuple[float, float]]:
+        return [
+            (self.x, self.y),
+            (self.x + self.width, self.y),
+            (self.x + self.width, self.y + self.height),
+            (self.x, self.y + self.height),
+        ]
+
     @property
     def center(self) -> Tuple[float, float]:
         return (self.x + self.width / 2, self.y + self.height / 2)
@@ -179,7 +218,10 @@ class OBBAnnotation(Annotation):
             area += self.points[i][0] * self.points[j][1]
             area -= self.points[j][0] * self.points[i][1]
         return abs(area) / 2.0
-    
+
+    def outline(self) -> List[Tuple[float, float]]:
+        return self.points
+
     @property
     def center(self) -> Tuple[float, float]:
         """Calculate center of OBB."""

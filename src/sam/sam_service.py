@@ -67,6 +67,49 @@ SAM2_CONFIG_MAP = {
 }
 
 
+def contour_pixel_area(binary_mask: np.ndarray, contour: np.ndarray) -> int:
+    """Count the mask pixels inside one outer contour (holes in the mask excluded)."""
+    x, y, w, h = cv2.boundingRect(contour)
+    region = np.zeros((h, w), dtype=np.uint8)
+    cv2.drawContours(region, [contour - np.array([x, y])], -1, 1, thickness=cv2.FILLED)
+    return int(np.count_nonzero(region.astype(bool) & (binary_mask[y:y + h, x:x + w] > 0)))
+
+
+def mask_to_polygons_with_area(mask: np.ndarray, settings) -> List[Tuple[List[Tuple[float, float]], int]]:
+    """
+    Convert a mask to simplified polygons, one per connected outer region,
+    each paired with the exact number of mask pixels it encloses.
+    `settings` provides mask_threshold, min_area, simplification_epsilon, max_vertices.
+    """
+    results = []
+
+    if mask.ndim == 3:
+        mask = mask[0]
+    binary_mask = (mask > settings.mask_threshold).astype(np.uint8) * 255
+
+    contours, _ = cv2.findContours(binary_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    for contour in contours:
+        # Filter small contours
+        if cv2.contourArea(contour) < settings.min_area:
+            continue
+
+        # Simplify contour
+        epsilon = settings.simplification_epsilon
+        simplified = cv2.approxPolyDP(contour, epsilon, True)
+
+        # Limit max vertices
+        while len(simplified) > settings.max_vertices and epsilon < 20:
+            epsilon *= 1.5
+            simplified = cv2.approxPolyDP(contour, epsilon, True)
+
+        if len(simplified) >= 3:
+            points = [(float(p[0][0]), float(p[0][1])) for p in simplified]
+            results.append((points, contour_pixel_area(binary_mask, contour)))
+
+    return results
+
+
 @dataclass
 class SamSettings:
     """SAM configuration settings."""
@@ -641,37 +684,11 @@ class SamService:
         Convert binary mask to polygon(s).
         Handles multiple components and applies simplification.
         """
-        polygons = []
-        
-        # Threshold mask
-        binary_mask = (mask > self.settings.mask_threshold).astype(np.uint8) * 255
-        
-        # Find contours
-        contours, hierarchy = cv2.findContours(
-            binary_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-        )
-        
-        for contour in contours:
-            # Filter small contours
-            area = cv2.contourArea(contour)
-            if area < self.settings.min_area:
-                continue
-            
-            # Simplify contour
-            epsilon = self.settings.simplification_epsilon
-            simplified = cv2.approxPolyDP(contour, epsilon, True)
-            
-            # Limit max vertices
-            while len(simplified) > self.settings.max_vertices and epsilon < 20:
-                epsilon *= 1.5
-                simplified = cv2.approxPolyDP(contour, epsilon, True)
-            
-            # Convert to point list
-            if len(simplified) >= 3:
-                points = [(float(p[0][0]), float(p[0][1])) for p in simplified]
-                polygons.append(points)
-        
-        return polygons
+        return [points for points, _ in self.mask_to_polygons_with_area(mask)]
+
+    def mask_to_polygons_with_area(self, mask: np.ndarray) -> List[Tuple[List[Tuple[float, float]], int]]:
+        """Like mask_to_polygons, with each polygon's exact mask pixel count."""
+        return mask_to_polygons_with_area(mask, self.settings)
     
     def _compute_weights_hash(self, path: Path) -> str:
         """Compute hash of weights file for cache invalidation."""

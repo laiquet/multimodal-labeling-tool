@@ -72,6 +72,7 @@ class SmartPolygonTool(BaseTool):
 
         # Mask candidates
         self._candidates: List[List[Tuple[float, float]]] = []
+        self._candidate_pixel_areas: List[int] = []  # Mask pixel count per candidate
         self._current_candidate_idx = 0
 
         # Debounce timer - must have parent to prevent GC issues on Windows
@@ -180,13 +181,15 @@ class SmartPolygonTool(BaseTool):
         """Get current session ID for tracking stale results."""
         return self._inference_request_counter
 
-    def set_mask_candidates(self, candidates: List[List[Tuple[float, float]]], session_id: int = -1):
+    def set_mask_candidates(self, candidates: List[List[Tuple[float, float]]], session_id: int = -1,
+                            pixel_areas: Optional[List[int]] = None):
         """Set mask candidates from SAM inference.
 
         Args:
             candidates: List of polygon point lists
             session_id: Session ID when inference was requested. If -1, always accept.
                         If provided, only accept if matches current session.
+            pixel_areas: Mask pixel count for each candidate, if known
         """
         # Ignore stale results from previous sessions
         if session_id != -1 and session_id != self._inference_request_counter:
@@ -198,6 +201,7 @@ class SmartPolygonTool(BaseTool):
             return
 
         self._candidates = candidates
+        self._candidate_pixel_areas = list(pixel_areas or [])
         self._current_candidate_idx = 0
         if candidates:
             self._show_candidate(0)
@@ -374,17 +378,20 @@ class SmartPolygonTool(BaseTool):
             self.status_message.emit("No mask to accept")
             return
 
-        points = self._candidates[self._current_candidate_idx]
+        idx = self._current_candidate_idx
+        points = self._candidates[idx]
         if len(points) < 3:
             self.status_message.emit("Invalid polygon")
             return
 
+        has_area = len(self._candidate_pixel_areas) == len(self._candidates)
         annotation = PolygonAnnotation(
             class_id=self._class_id,
             class_name=self._class_name,
             color=self._color,
             source=AnnotationSource.SAM,
-            points=points
+            points=points,
+            mask_area=self._candidate_pixel_areas[idx] if has_area else None,
         )
 
         print(f"[{self._label}] Creating polygon with {len(points)} points, emitting polygon_created signal")
@@ -417,6 +424,7 @@ class SmartPolygonTool(BaseTool):
             self._inference_request_counter += 1
             self._debounce_timer.stop()
             self._candidates.clear()
+            self._candidate_pixel_areas.clear()
             self._current_candidate_idx = 0
             self._clear_preview()
 
@@ -437,6 +445,7 @@ class SmartPolygonTool(BaseTool):
         self._box = None
         self._prompt_history.clear()
         self._candidates.clear()
+        self._candidate_pixel_areas.clear()
         self._current_candidate_idx = 0
         self._left_pressed = False
         self._drawing_box = False

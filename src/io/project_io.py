@@ -350,6 +350,7 @@ class ProjectIO:
             "modified_at": ann.modified_at,
             "confidence": ann.confidence,
             "notes": ann.notes,
+            "mask_area": ann.mask_area,
         }
         
         if isinstance(ann, PolygonAnnotation):
@@ -384,6 +385,7 @@ class ProjectIO:
                 modified_at=data.get("modified_at", 0),
                 confidence=data.get("confidence"),
                 notes=data.get("notes", ""),
+                mask_area=data.get("mask_area"),
                 points=[tuple(p) for p in data["points"]],
             )
         elif data.get("type") == "obb":
@@ -399,6 +401,7 @@ class ProjectIO:
                 modified_at=data.get("modified_at", 0),
                 confidence=data.get("confidence"),
                 notes=data.get("notes", ""),
+                mask_area=data.get("mask_area"),
                 points=[tuple(p) for p in data["points"]],
             )
         else:
@@ -414,6 +417,7 @@ class ProjectIO:
                 modified_at=data.get("modified_at", 0),
                 confidence=data.get("confidence"),
                 notes=data.get("notes", ""),
+                mask_area=data.get("mask_area"),
                 x=data["x"],
                 y=data["y"],
                 width=data["width"],

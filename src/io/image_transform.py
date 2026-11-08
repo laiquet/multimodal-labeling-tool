@@ -201,6 +201,12 @@ def _apply(matrix: np.ndarray, points) -> List[Tuple[float, float]]:
     return out
 
 
+def _is_right_angle(matrix: np.ndarray) -> bool:
+    """True for rotations by a multiple of 90 degrees (no scaling)."""
+    a = np.asarray(matrix, dtype=float)[:2, :2]
+    return bool(np.allclose(a, np.round(a)) and np.isclose(abs(np.linalg.det(a)), 1.0))
+
+
 def _clip_polygon(points, width: float, height: float) -> List[Tuple[float, float]]:
     """Sutherland-Hodgman clip of a polygon against [0,width] x [0,height]."""
     def clip(pts, inside, intersect):
@@ -257,6 +263,10 @@ def transform_annotation(ann: Annotation, matrix: np.ndarray,
     enclosing the rotated rectangle.
     """
     new_ann = copy.deepcopy(ann)
+    # Only right-angle rotations keep the pixel grid, and with it the mask
+    # pixel count; any clipping below also drops it.
+    if not _is_right_angle(matrix):
+        new_ann.mask_area = None
 
     if isinstance(ann, BBoxAnnotation):
         corners = _apply(matrix, [(ann.x, ann.y), (ann.x + ann.width, ann.y),
@@ -275,6 +285,7 @@ def transform_annotation(ann: Annotation, matrix: np.ndarray,
     if isinstance(ann, OBBAnnotation):
         pts = _apply(matrix, ann.points)
         if not _inside(pts, new_w, new_h):
+            new_ann.mask_area = None
             clipped = _clip_polygon(pts, new_w, new_h)
             if _polygon_area(clipped) < MIN_ANNOTATION_AREA:
                 return None
@@ -287,6 +298,7 @@ def transform_annotation(ann: Annotation, matrix: np.ndarray,
     if isinstance(ann, PolygonAnnotation):
         pts = _apply(matrix, ann.points)
         if not _inside(pts, new_w, new_h):
+            new_ann.mask_area = None
             pts = _clip_polygon(pts, new_w, new_h)
             if len(pts) < 3 or _polygon_area(pts) < MIN_ANNOTATION_AREA:
                 return None

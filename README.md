@@ -12,8 +12,8 @@ A professional desktop image annotation tool built with PySide6, featuring manua
 - **Select Tool** (V) — Select, edit, and move annotations with vertex editing
 - **Pan Tool** (H) — Navigate the canvas
 - **Polygon Tool** (P) — Create manual polygon annotations
-- **Smart Polygon Tool** (S) — AI-assisted annotation using SAM point/box prompts
-- **SAM3 Point/Box Tool** (Shift+S) — The same point/box workflow, powered by SAM3
+- **Smart (SAM 2)** (S) — AI-assisted annotation using SAM point/box prompts
+- **Smart (SAM 3)** (Shift+S) — The same point/box workflow, powered by SAM3
 - **BBox Tool** (B) — Create bounding box annotations
 - **OBB Tool** (O) — Create oriented bounding box annotations
 
@@ -46,6 +46,15 @@ A professional desktop image annotation tool built with PySide6, featuring manua
 - **Polygons** — Drag vertices to reshape, double-click edge to add vertex, right-click vertex to remove (min 3 vertices enforced)
 - **Bounding Boxes** — Drag corner handles to resize with automatic normalization (width/height always positive)
 - **Oriented Bounding Boxes** — Drag any of the 4 corner points to reshape
+
+### Plot Labeled Images
+- Draw polygon, bounding box and oriented box labels on images and browse them in the app
+- Accessible via **Plot → Plot Labeled Images** (Ctrl+Shift+P)
+- Reads YOLO `.txt` (detection, segmentation, OBB) and SAM 2 `.json` labels, or the open project's annotations
+- Class names from `labelmap.txt` / `classes.txt`, adjustable line width and fill opacity
+- Width and height lines (in pixels) drawn across each object's center
+- Save the current or all annotated images to a folder (originals are never overwritten)
+- Export a measurements CSV: one row per object with the image file name as id, pixel area, width and height
 
 ### Data Generation
 - Generate spot analysis data from annotated images and YOLO labels
@@ -134,9 +143,9 @@ wget https://dl.fbaipublicfiles.com/segment_anything/sam_vit_h_4b8939.pth
 # or sam_vit_b_01ec64.pth (lightest)
 ```
 
-Then configure the checkpoint path in **SAM → SAM2 Settings**.
+Then choose the checkpoint in the **SAM 2** tab of **SAM → SAM Settings**. Fine-tuned SAM 2 checkpoints work too; if the sam2 library can't tell the model size from the filename, either enter its config (e.g. `configs/sam2.1/sam2.1_hiera_b+.yaml`) or leave it empty to load through Ultralytics. The checkpoint is remembered between sessions and loaded on first use.
 
-### SAM3 Setup (for Text Prompts)
+### SAM3 Setup (for Text and Point/Box Prompts)
 
 SAM3 requires Ultralytics with SAM3 support:
 
@@ -153,6 +162,8 @@ pip install git+https://github.com/ultralytics/CLIP.git
 ```
 
 > **Note**: You must request access to SAM3 weights at [huggingface.co/facebook/sam3](https://huggingface.co/facebook/sam3)
+
+`weights/sam3.pt` is used by default. To use a different or fine-tuned checkpoint, choose it in the **SAM 3** tab of **SAM → SAM Settings**. The filename must contain `sam3` (e.g. `sam3_finetuned.pt`) so the right model architecture is used.
 
 ### YOLO Setup (for Auto-Labeling)
 
@@ -196,9 +207,26 @@ python main.py
 
 ### SAM3 Point/Box Segmentation
 
-1. Click **🖱 Point / Box Tool** in the SAM3 panel, the **SAM3** toolbar button, or press **Shift+S** (the model loads on first use)
+1. Click **🖱 Point / Box Tool** in the SAM3 panel, the **Smart (SAM 3)** toolbar button, or press **Shift+S** (the model loads on first use)
 2. Drag a box around an object and/or click points on it — same controls as the Smart Polygon Tool
 3. Press **Enter** to accept the mask as a polygon
+
+### Plot Labeled Images
+
+1. Open **Plot → Plot Labeled Images** (Ctrl+Shift+P)
+2. Choose **Images + label files** and pick an images **Folder...** or individual **Files...**, or choose **Current project's annotations**
+3. Optionally set the **Labels folder** and **Class names** file; otherwise labels are looked up next to the images, in `../labels/` or `labels/`, and class names in a nearby `labelmap.txt` / `classes.txt`
+4. Click **Load & Plot**, then browse with the list or **Previous / Next** (scroll to zoom, double-click to fit)
+5. Click **Save Current...** or **Save All...** to write the annotated images (same format as the source, PNG or JPG)
+6. Click **Export CSV...** to save the measurements of every object:
+
+| Column | Meaning |
+|--------|---------|
+| `image` | Image file name (the id) |
+| `object` | Object number within the image |
+| `class_id`, `class_name`, `type` | Class and shape type (`polygon`, `bbox`, `obb`) |
+| `area_px` | Area in pixels: exact mask pixel count for SAM masks (`area_source` = `mask`), otherwise pixels inside the outline (`outline`) |
+| `width_px`, `height_px` | Horizontal and vertical extent of the object in pixels, as drawn on the images |
 
 ### Data Generation
 
@@ -233,6 +261,7 @@ python main.py
 | Redo | Ctrl+Y |
 | Delete Selected | Delete |
 | Delete All | Ctrl+Shift+Delete |
+| Plot Labeled Images | Ctrl+Shift+P |
 
 ## Tool Guides
 

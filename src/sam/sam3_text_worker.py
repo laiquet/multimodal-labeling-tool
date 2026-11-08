@@ -3,7 +3,7 @@ Background worker for SAM3 text prompt inference.
 """
 from PySide6.QtCore import QObject, Signal, QRunnable, QThreadPool, QMutex
 from typing import List, Tuple, Optional
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass
@@ -22,6 +22,7 @@ class Sam3TextResult:
     polygons: List[List[Tuple[float, float]]]  # List of polygon point lists
     labels: List[str]  # Label for each polygon
     error: str = ""
+    pixel_areas: List[int] = field(default_factory=list)  # Mask pixels per polygon
 
 
 class Sam3TextWorkerSignals(QObject):
@@ -89,23 +90,26 @@ class Sam3TextWorker(QRunnable):
             self.signals.progress.emit(request_id, "Converting masks to polygons...")
             all_polygons = []
             all_labels = []
-            
+            all_pixel_areas = []
+
             for i, mask in enumerate(masks):
                 if self._cancelled:
                     return
-                
-                polygons = self.sam3_service.mask_to_polygons(mask)
+
+                polygons = self.sam3_service.mask_to_polygons_with_area(mask)
                 if polygons:
                     # Take the largest polygon from each mask
-                    largest = max(polygons, key=lambda p: self._polygon_area(p))
+                    largest, pixels = max(polygons, key=lambda p: self._polygon_area(p[0]))
                     all_polygons.append(largest)
                     all_labels.append(labels[i] if i < len(labels) else labels[-1])
-            
+                    all_pixel_areas.append(pixels)
+
             self.signals.finished.emit(Sam3TextResult(
                 request_id=request_id,
                 success=True,
                 polygons=all_polygons,
                 labels=all_labels,
+                pixel_areas=all_pixel_areas,
             ))
             
         except Exception as e:

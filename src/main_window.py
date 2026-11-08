@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, Signal, Slot, QTimer, QSettings
 from PySide6.QtGui import QAction, QKeySequence, QIcon, QUndoStack, QCloseEvent, QPixmapCache
 
+from dataclasses import fields
 from pathlib import Path
 from typing import Optional
 
@@ -82,6 +83,9 @@ class MainWindow(QMainWindow):
         # SAM3 point/box service: interactive SAM3 model, loaded when its tool is first used
         self._sam3_interactive_service: Optional[SamService] = None
         self._sam3_interactive_manager: Optional[SamInferenceManager] = None
+
+        # Checkpoint paths etc. chosen in SAM Settings survive restarts
+        self._restore_sam_settings()
 
         # Autosave timer
         self._autosave_timer = QTimer(self)
@@ -275,11 +279,18 @@ class MainWindow(QMainWindow):
         
         data_gen_action = data_menu.addAction("Data Generation...")
         data_gen_action.triggered.connect(self._show_data_generator)
-        
+
+        # Plot menu
+        plot_menu = menubar.addMenu("&Plot")
+
+        plot_action = plot_menu.addAction("Plot Labeled Images...")
+        plot_action.setShortcut("Ctrl+Shift+P")
+        plot_action.triggered.connect(self._show_plot_dialog)
+
         # SAM menu
         sam_menu = menubar.addMenu("&SAM")
         
-        sam_settings_action = sam_menu.addAction("SAM2 Settings...")
+        sam_settings_action = sam_menu.addAction("SAM Settings...")
         sam_settings_action.triggered.connect(self._show_sam_settings)
     
     def _setup_toolbar(self):
@@ -294,8 +305,8 @@ class MainWindow(QMainWindow):
             (ToolType.SELECT, "Select", "V"),
             (ToolType.PAN, "Pan", "H"),
             (ToolType.POLYGON, "Polygon", "P"),
-            (ToolType.SMART_POLYGON, "Smart", "S"),
-            (ToolType.SAM3_INTERACTIVE, "SAM3", "Shift+S"),
+            (ToolType.SMART_POLYGON, "Smart (SAM 2)", "S"),
+            (ToolType.SAM3_INTERACTIVE, "Smart (SAM 3)", "Shift+S"),
             (ToolType.BBOX, "BBox", "B"),
             (ToolType.OBB, "OBB", "O"),
             (ToolType.ALIGN, "Align", "L"),
@@ -724,6 +735,7 @@ class MainWindow(QMainWindow):
             w, h = self._scene.image_size
             image.width = w
             image.height = h
+            self._properties_panel.set_image_size(w, h)
             
             # Load annotations
             self._scene.clear_annotations()
@@ -1081,7 +1093,15 @@ class MainWindow(QMainWindow):
                     self._project.current_image.dirty = True
                     self._update_save_state(clean=False)
                     self._scene.update_obb(ann)
-    
+            if ann:
+                self._shape_edited(ann)
+
+    def _shape_edited(self, ann):
+        """The shape no longer matches its SAM mask; keep Properties current."""
+        ann.mask_area = None
+        if ann.id == self._selected_annotation_id:
+            self._properties_panel.refresh_geometry()
+
     def _on_vertex_added(self, ann_id: str, insert_idx: int, x: float, y: float):
         """Handle adding a new vertex to polygon."""
         if not self._project or not self._project.current_image:
@@ -1099,6 +1119,7 @@ class MainWindow(QMainWindow):
             
             self._project.current_image.dirty = True
             self._update_save_state(clean=False)
+            self._shape_edited(ann)
             print(f"[MainWindow] Added vertex at index {insert_idx}")
     
     def _on_vertex_removed(self, ann_id: str, vertex_idx: int):
@@ -1124,6 +1145,7 @@ class MainWindow(QMainWindow):
                 
                 self._project.current_image.dirty = True
                 self._update_save_state(clean=False)
+                self._shape_edited(ann)
                 print(f"[MainWindow] Removed vertex at index {vertex_idx}")
     
     def _delete_selected(self):
@@ -1686,45 +1708,102 @@ class MainWindow(QMainWindow):
             else:
                 QMessageBox.warning(self, "SAM", "Failed to load SAM model")
     
+    # Settings keys are "<prefix>/<field>", one prefix per settings dataclass
+    _SAM_SETTINGS_PREFIXES = (("sam2", "_sam_settings"), ("sam3", "_sam3_text_settings"))
+
+    def _restore_sam_settings(self):
+        """Load saved SAM 2 / SAM 3 settings over the defaults."""
+        for prefix, attr in self._SAM_SETTINGS_PREFIXES:
+            settings = getattr(self, attr)
+            for f in fields(settings):
+                key = f"{prefix}/{f.name}"
+                if not self._settings.contains(key):
+                    continue
+                default = getattr(settings, f.name)
+                try:
+                    setattr(settings, f.name, self._settings.value(key, default, type=type(default)))
+                except (TypeError, ValueError):
+                    pass  # Keep the default for unreadable values
+
+    def _save_sam_settings(self):
+        for prefix, attr in self._SAM_SETTINGS_PREFIXES:
+            settings = getattr(self, attr)
+            for f in fields(settings):
+                self._settings.setValue(f"{prefix}/{f.name}", getattr(settings, f.name))
+
     def _show_sam_settings(self):
-        """Show SAM settings dialog."""
-        dialog = SamSettingsDialog(self._sam_settings, self)
-        if dialog.exec():
-            self._sam_settings = dialog.get_settings()
-            # Reload model if checkpoint changed
-            if self._sam_settings.checkpoint_path:
-                self._reload_sam_model()
-    
+        """Show SAM settings dialog (SAM 2 and SAM 3 sections)."""
+        model_keys = lambda s, names: tuple(getattr(s, n) for n in names)
+        sam2_model_fields = ("checkpoint_path", "sam2_model_cfg", "model_type", "device")
+        sam3_model_fields = ("checkpoint_path", "device", "half")
+        old_sam2 = model_keys(self._sam_settings, sam2_model_fields)
+        old_sam3 = model_keys(self._sam3_text_settings, sam3_model_fields)
+
+        dialog = SamSettingsDialog(self._sam_settings, self._sam3_text_settings, self)
+        if not dialog.exec():
+            return
+        self._save_sam_settings()
+
+        # SAM 2: services share the settings object, so post-processing changes
+        # apply right away; only a different model needs a reload.
+        sam2_changed = model_keys(self._sam_settings, sam2_model_fields) != old_sam2
+        if self._sam_settings.checkpoint_path and (sam2_changed or not self._sam_service.is_loaded):
+            self._reload_sam_model()
+
+        # SAM 3: drop loaded models when the model changed; they reload on next use
+        if model_keys(self._sam3_text_settings, sam3_model_fields) != old_sam3:
+            self._sam3_text_service.unload_model()
+            if self._sam3_interactive_service:
+                self._sam3_interactive_service.unload_model()
+                self._sam3_interactive_service = None
+            if self._current_tool is self._tools[ToolType.SAM3_INTERACTIVE]:
+                self._ensure_sam3_interactive_loaded()
+        elif self._sam3_interactive_service:
+            self._sync_sam3_interactive_settings(self._sam3_interactive_service.settings)
+
+    def _load_sam2_service(self) -> bool:
+        """Load the SAM 2 model from the current settings."""
+        self._sam_service = SamService(self._sam_settings)
+
+        self._update_sam_status("Loading SAM 2 model...")
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        QApplication.processEvents()
+        try:
+            loaded = self._sam_service.load_model()
+        finally:
+            QApplication.restoreOverrideCursor()
+
+        if not loaded:
+            self._sam_manager = None
+            self._update_sam_status("SAM 2 load failed")
+            return False
+
+        self._sam_manager = SamInferenceManager(self._sam_service, self)
+        self._sam_manager.result_ready.connect(self._on_sam_result)
+        self._sam_manager.status_changed.connect(self._update_sam_status)
+        self._update_sam_status(self._sam_service.get_device_info())
+        return True
+
     def _reload_sam_model(self):
         """Reload SAM model with current settings."""
-        self._sam_service = SamService(self._sam_settings)
-        
-        if self._sam_service.load_model():
-            self._sam_manager = SamInferenceManager(self._sam_service, self)
-            self._sam_manager.result_ready.connect(self._on_sam_result)
-            self._sam_manager.status_changed.connect(self._update_sam_status)
-            
-            # Connect to smart polygon tool
-            smart_tool = self._tools[ToolType.SMART_POLYGON]
-            try:
-                smart_tool.inference_requested.disconnect()
-            except RuntimeError:
-                pass  # Not connected
-            smart_tool.inference_requested.connect(self._on_sam_requested)
-            
-            self._update_sam_status(self._sam_service.get_device_info())
-            QMessageBox.information(self, "SAM", "SAM model loaded successfully!")
+        if self._load_sam2_service():
+            QMessageBox.information(self, "SAM", "SAM 2 model loaded successfully!")
         else:
-            QMessageBox.warning(self, "SAM", "Failed to load SAM model. Check console for details.")
-    
+            QMessageBox.warning(self, "SAM", "Failed to load SAM 2 model. Check console for details.")
+
     def _on_sam_requested(self, prompt):
         """Handle SAM inference request from tool."""
         if not self._project or not self._project.current_image:
             return
-        
+
         if not self._sam_manager:
-            self._update_status("SAM not loaded. Use SAM → Load SAM Model first")
-            return
+            # Load the checkpoint saved in SAM Settings on first use
+            if not self._sam_settings.checkpoint_path:
+                self._update_status("SAM 2 not configured. Choose a checkpoint in SAM → SAM Settings")
+                return
+            if not self._load_sam2_service():
+                QMessageBox.warning(self, "SAM", "Failed to load SAM 2 model. Check console for details.")
+                return
         
         # Capture the session ID before making the request
         smart_tool = self._tools[ToolType.SMART_POLYGON]
@@ -1743,7 +1822,7 @@ class MainWindow(QMainWindow):
         if result.success and result.polygons:
             # Pass the session ID to filter stale results
             session_id = getattr(self, '_pending_sam_session', -1)
-            smart_tool.set_mask_candidates(result.polygons, session_id)
+            smart_tool.set_mask_candidates(result.polygons, session_id, result.pixel_areas)
     
     def _update_sam_status(self, status: str):
         """Update SAM status in status bar."""
@@ -1757,15 +1836,8 @@ class MainWindow(QMainWindow):
         if service and service.is_loaded and service.settings.checkpoint_path == checkpoint:
             return True
 
-        text = self._sam3_text_settings
-        settings = SamSettings(
-            checkpoint_path=checkpoint,
-            device=text.device,
-            mask_threshold=text.mask_threshold,
-            min_area=text.min_area,
-            simplification_epsilon=text.simplification_epsilon,
-            max_vertices=text.max_vertices,
-        )
+        settings = SamSettings(checkpoint_path=checkpoint, device=self._sam3_text_settings.device)
+        self._sync_sam3_interactive_settings(settings)
         service = SamService(settings)
 
         self._update_sam_status("Loading SAM3 point/box model...")
@@ -1794,6 +1866,13 @@ class MainWindow(QMainWindow):
         self._update_sam_status(service.get_device_info())
         return True
 
+    def _sync_sam3_interactive_settings(self, target: SamSettings):
+        """Copy the SAM 3 post-processing settings to the point/box service settings."""
+        source = self._sam3_text_settings
+        for name in ("mask_threshold", "min_area", "simplification_epsilon",
+                     "max_vertices", "top_k_candidates"):
+            setattr(target, name, getattr(source, name))
+
     def _on_sam3_interactive_requested(self, prompt):
         """Handle a point/box inference request from the SAM3 tool."""
         if not self._project or not self._project.current_image:
@@ -1816,7 +1895,9 @@ class MainWindow(QMainWindow):
         """Handle a point/box inference result for the SAM3 tool."""
         if result.success and result.polygons:
             session_id = getattr(self, '_pending_sam3_session', -1)
-            self._tools[ToolType.SAM3_INTERACTIVE].set_mask_candidates(result.polygons, session_id)
+            self._tools[ToolType.SAM3_INTERACTIVE].set_mask_candidates(
+                result.polygons, session_id, result.pixel_areas
+            )
     
     # SAM3 Text Segmentation
     def _show_sam3_text_dialog(self):
@@ -1912,6 +1993,7 @@ class MainWindow(QMainWindow):
                 color=current_class.color if current_class else "#00FF00",
                 source=AnnotationSource.SAM,
                 label_status=LabelStatus.PROPOSED,  # Mark as proposal
+                mask_area=result.pixel_areas[i] if i < len(result.pixel_areas) else None,
             )
             
             # Add annotation using command for undo support
@@ -2253,5 +2335,11 @@ class MainWindow(QMainWindow):
     def _show_data_generator(self):
         """Show the data generation dialog."""
         dialog = DataGeneratorDialog(self)
+        dialog.exec()
+
+    def _show_plot_dialog(self):
+        """Plot labels on images and optionally save the annotated images."""
+        from .widgets.plot_dialog import PlotDialog
+        dialog = PlotDialog(self._project, self)
         dialog.exec()
 

@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, Signal
 
 from typing import Optional, List, Union
-from ..models import PolygonAnnotation, BBoxAnnotation, AnnotationSource, ClassDefinition
+from ..models import PolygonAnnotation, BBoxAnnotation, OBBAnnotation, AnnotationSource, ClassDefinition
 
 
 class PropertiesPanel(QWidget):
@@ -24,6 +24,7 @@ class PropertiesPanel(QWidget):
         super().__init__(parent)
         self._annotation = None
         self._classes: List[ClassDefinition] = []
+        self._image_size = (0, 0)  # Clips pixel counts to the image
         self._setup_ui()
     
     def _setup_ui(self):
@@ -55,8 +56,14 @@ class PropertiesPanel(QWidget):
         
         # Area
         self._area_label = QLabel("-")
+        self._area_label.setToolTip("Geometric area of the outline (shoelace formula)")
         form.addRow("Area:", self._area_label)
-        
+
+        # Pixel count (exact SAM mask pixels when available)
+        self._pixel_area_label = QLabel("-")
+        self._pixel_area_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        form.addRow("Pixel area:", self._pixel_area_label)
+
         # Vertices (for polygon)
         self._vertices_label = QLabel("-")
         form.addRow("Vertices:", self._vertices_label)
@@ -99,6 +106,9 @@ class PropertiesPanel(QWidget):
         if isinstance(annotation, PolygonAnnotation):
             self._type_label.setText("Polygon")
             self._vertices_label.setText(str(annotation.num_vertices))
+        elif isinstance(annotation, OBBAnnotation):
+            self._type_label.setText("Oriented Box")
+            self._vertices_label.setText("-")
         else:
             self._type_label.setText("Bounding Box")
             self._vertices_label.setText("-")
@@ -119,18 +129,45 @@ class PropertiesPanel(QWidget):
             self._confidence_spin.setValue(0)
         
         # Area
-        self._area_label.setText(f"{annotation.area:.1f} px²")
-        
+        self.refresh_geometry()
+
         # Notes
         self._notes_edit.blockSignals(True)
         self._notes_edit.setPlainText(annotation.notes)
         self._notes_edit.blockSignals(False)
     
+    def refresh_geometry(self):
+        """Update the shape-derived fields after the annotation's points changed."""
+        annotation = self._annotation
+        if annotation is None:
+            return
+        self._area_label.setText(f"{annotation.area:.1f} px²")
+        if isinstance(annotation, PolygonAnnotation):
+            self._vertices_label.setText(str(annotation.num_vertices))
+
+        pixels = annotation.pixel_area(*self._image_size)
+        if annotation.mask_area is not None:
+            self._pixel_area_label.setText(f"{pixels:,} px (SAM mask)")
+            self._pixel_area_label.setToolTip(
+                "Exact number of pixels in the SAM mask this shape was traced from"
+            )
+        else:
+            self._pixel_area_label.setText(f"{pixels:,} px")
+            self._pixel_area_label.setToolTip(
+                "Number of image pixels whose centers lie inside the shape"
+            )
+
+    def set_image_size(self, width: int, height: int):
+        """Size of the current image, used to clip pixel counts."""
+        self._image_size = (width, height)
+
     def _show_empty(self):
         """Show empty state."""
         self._type_label.setText("-")
         self._source_label.setText("-")
         self._area_label.setText("-")
+        self._pixel_area_label.setText("-")
+        self._pixel_area_label.setToolTip("")
         self._vertices_label.setText("-")
         self._confidence_spin.setValue(0)
         self._notes_edit.clear()

@@ -3,7 +3,7 @@ Background worker for SAM inference.
 """
 from PySide6.QtCore import QObject, Signal, QRunnable, QThreadPool, QMutex
 from typing import List, Tuple, Optional
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import time
 
 
@@ -25,6 +25,7 @@ class SamResult:
     polygons: List[List[Tuple[float, float]]]  # List of polygon candidates
     scores: List[float]
     error: str = ""
+    pixel_areas: List[int] = field(default_factory=list)  # Mask pixels per polygon
 
 
 class SamWorkerSignals(QObject):
@@ -94,23 +95,26 @@ class SamWorker(QRunnable):
             self.signals.progress.emit(request_id, "Converting masks to polygons...")
             all_polygons = []
             all_scores = []
-            
+            all_pixel_areas = []
+
             for mask, score in results:
                 if self._cancelled:
                     return
-                
-                polygons = self.sam_service.mask_to_polygons(mask)
+
+                polygons = self.sam_service.mask_to_polygons_with_area(mask)
                 if polygons:
                     # Take the largest polygon from each mask
-                    largest = max(polygons, key=lambda p: self._polygon_area(p))
+                    largest, pixels = max(polygons, key=lambda p: self._polygon_area(p[0]))
                     all_polygons.append(largest)
                     all_scores.append(score)
-            
+                    all_pixel_areas.append(pixels)
+
             self.signals.finished.emit(SamResult(
                 request_id=request_id,
                 success=True,
                 polygons=all_polygons,
                 scores=all_scores,
+                pixel_areas=all_pixel_areas,
             ))
             
         except Exception as e:
