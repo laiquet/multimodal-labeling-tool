@@ -22,7 +22,8 @@ class ClassPanel(QWidget):
     class_added = Signal(object)  # ClassDefinition
     class_removed = Signal(int)  # class_id
     class_modified = Signal(object)  # ClassDefinition
-    
+    keypoint_schema_requested = Signal(int)  # class_id
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._classes: List[ClassDefinition] = []
@@ -93,6 +94,9 @@ class ClassPanel(QWidget):
             text = f"[{cls.id}] {cls.name}"
             if cls.hotkey:
                 text += f" [{cls.hotkey}]"
+            if cls.keypoints is not None:
+                text += f"  · {cls.keypoints.num_keypoints} keypoints"
+                item.setToolTip("Keypoints: " + ", ".join(cls.keypoints.names))
             item.setText(text)
             
             item.setData(Qt.UserRole, cls.id)
@@ -129,7 +133,11 @@ class ClassPanel(QWidget):
         
         color_action = menu.addAction("Change Color")
         color_action.triggered.connect(lambda: self._change_color(item))
-        
+
+        class_id = item.data(Qt.UserRole)
+        schema_action = menu.addAction("Keypoint Schema...")
+        schema_action.triggered.connect(lambda: self.keypoint_schema_requested.emit(class_id))
+
         menu.addSeparator()
         
         delete_action = menu.addAction("Delete")

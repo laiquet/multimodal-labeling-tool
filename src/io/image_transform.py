@@ -20,7 +20,7 @@ from typing import List, Optional, Tuple
 import cv2
 import numpy as np
 
-from ..models import Annotation, PolygonAnnotation, BBoxAnnotation, OBBAnnotation
+from ..models import Annotation, PolygonAnnotation, BBoxAnnotation, OBBAnnotation, KeypointAnnotation, Keypoint
 
 
 class RotationMode(Enum):
@@ -268,6 +268,9 @@ def transform_annotation(ann: Annotation, matrix: np.ndarray,
     if not _is_right_angle(matrix):
         new_ann.mask_area = None
 
+    if isinstance(ann, KeypointAnnotation):
+        return _transform_keypoints(ann, new_ann, matrix, new_w, new_h)
+
     if isinstance(ann, BBoxAnnotation):
         corners = _apply(matrix, [(ann.x, ann.y), (ann.x + ann.width, ann.y),
                                   (ann.x + ann.width, ann.y + ann.height),
@@ -305,6 +308,37 @@ def transform_annotation(ann: Annotation, matrix: np.ndarray,
         new_ann.points = pts
         return new_ann
 
+    return new_ann
+
+
+def _transform_keypoints(ann: KeypointAnnotation, new_ann: KeypointAnnotation, matrix: np.ndarray,
+                         new_w: int, new_h: int) -> Optional[KeypointAnnotation]:
+    """
+    Move each labeled keypoint with the image; points that leave the image
+    become not labeled. The box follows the points (auto box) or is
+    transformed like a bounding box. None when nothing is left.
+    """
+    labeled = [i for i, k in enumerate(ann.keypoints) if k.labeled]
+    moved = _apply(matrix, [(ann.keypoints[i].x, ann.keypoints[i].y) for i in labeled]) if labeled else []
+    keypoints = [Keypoint() for _ in ann.keypoints]
+    for i, (x, y) in zip(labeled, moved):
+        if 0 <= x <= new_w and 0 <= y <= new_h:
+            keypoints[i] = Keypoint(x, y, ann.keypoints[i].visibility)
+    new_ann.keypoints = keypoints
+
+    corners = _apply(matrix, [(ann.x, ann.y), (ann.x + ann.width, ann.y),
+                              (ann.x + ann.width, ann.y + ann.height), (ann.x, ann.y + ann.height)])
+    xs = [p[0] for p in corners]
+    ys = [p[1] for p in corners]
+    x0, x1 = max(0.0, min(xs)), min(float(new_w), max(xs))
+    y0, y1 = max(0.0, min(ys)), min(float(new_h), max(ys))
+    box_left = x1 > x0 and y1 > y0 and (x1 - x0) * (y1 - y0) >= MIN_ANNOTATION_AREA
+    if ann.auto_box and new_ann.fit_box(new_w, new_h):
+        return new_ann
+    if not box_left:
+        # The box left the image but some points didn't: box them instead
+        return new_ann if new_ann.fit_box(new_w, new_h) else None
+    new_ann.x, new_ann.y, new_ann.width, new_ann.height = x0, y0, x1 - x0, y1 - y0
     return new_ann
 
 

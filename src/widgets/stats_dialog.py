@@ -58,7 +58,7 @@ class StatsDialog(QDialog):
         ax1.set_title("Objects per class")
         ax1.set_xlabel("objects")
 
-        types = {"polygon": "Polygons", "bbox": "Boxes", "obb": "Oriented boxes"}
+        types = {"polygon": "Polygons", "bbox": "Boxes", "obb": "Oriented boxes", "keypoints": "Keypoints"}
         bars = ax2.bar([types[t] for t in types], [s.per_type.get(t, 0) for t in types], color=color)
         ax2.bar_label(bars, padding=3, fontsize=8)
         ax2.set_title("Objects per shape type")

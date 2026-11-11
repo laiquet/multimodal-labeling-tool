@@ -41,6 +41,9 @@ class YoloSettings:
     max_vertices: int = 1000  # Higher = finer polygons (was 500)
     min_area: int = 100
 
+    # Pose models: keypoints below this confidence count as not found
+    keypoint_confidence: float = 0.5
+
 
 @dataclass
 class YoloPrediction:
@@ -51,6 +54,8 @@ class YoloPrediction:
     bbox: Tuple[float, float, float, float]  # x, y, w, h
     polygon: Optional[List[Tuple[float, float]]] = None
     mask: Optional[np.ndarray] = None
+    # Pose models: (x, y, visibility) per keypoint, visibility 2 = visible, 0 = not found
+    keypoints: Optional[List[Tuple[float, float, int]]] = None
 
 
 @dataclass
@@ -76,6 +81,8 @@ class YoloService:
         self._weights_hash: str = ""
         self._model_name: str = ""
         self._is_segmentation: bool = False
+        self._is_pose: bool = False
+        self._keypoint_names: Dict[int, List[str]] = {}
         self._class_names: Dict[int, str] = {}
     
     @property
@@ -93,6 +100,15 @@ class YoloService:
     @property
     def is_segmentation_model(self) -> bool:
         return self._is_segmentation
+
+    @property
+    def is_pose_model(self) -> bool:
+        return self._is_pose
+
+    @property
+    def keypoint_names(self) -> Dict[int, List[str]]:
+        """Keypoint names per class id, when the pose model was trained with them."""
+        return self._keypoint_names
     
     def load_model(self) -> bool:
         """Load YOLO model from weights file."""
@@ -127,6 +143,9 @@ class YoloService:
             # Detect model type (segmentation vs detection)
             task = getattr(self._model, 'task', 'detect')
             self._is_segmentation = task == 'segment' or 'seg' in weights_path.stem.lower()
+            self._is_pose = task == 'pose'
+            names = getattr(getattr(self._model, 'model', None), 'kpt_names', None)
+            self._keypoint_names = {int(k): [str(n) for n in v] for k, v in names.items()} if isinstance(names, dict) else {}
             
             # Get class names
             if hasattr(self._model, 'names'):
@@ -143,7 +162,8 @@ class YoloService:
                 except ImportError:
                     device = "cpu"
             
-            print(f"YOLO model loaded: {self._model_name} ({'segmentation' if self._is_segmentation else 'detection'}) on {device}")
+            kind = "pose" if self._is_pose else "segmentation" if self._is_segmentation else task
+            print(f"YOLO model loaded: {self._model_name} ({kind}) on {device}")
             return True
             
         except Exception as e:
@@ -192,6 +212,8 @@ class YoloService:
             if result.boxes is not None:
                 boxes = result.boxes
                 masks = result.masks if hasattr(result, 'masks') and result.masks is not None else None
+                kpts = getattr(result, 'keypoints', None)
+                kpt_data = kpts.data.cpu().numpy() if kpts is not None and kpts.data is not None else None
                 
                 for i, box in enumerate(boxes):
                     # Get box coordinates (xyxy -> x, y, w, h)
@@ -212,12 +234,22 @@ class YoloService:
                     if output_type == OutputType.POLYGON and polygon is None and self._is_segmentation:
                         continue
                     
+                    keypoints = None
+                    if kpt_data is not None and i < len(kpt_data):
+                        keypoints = []
+                        for row in kpt_data[i]:
+                            x, y = float(row[0]), float(row[1])
+                            conf = float(row[2]) if len(row) > 2 else 1.0
+                            found = conf >= self.settings.keypoint_confidence and (x > 0 or y > 0)
+                            keypoints.append((x, y, 2) if found else (0.0, 0.0, 0))
+
                     pred = YoloPrediction(
                         class_id=class_id,
                         class_name=class_name,
                         confidence=confidence,
                         bbox=bbox,
                         polygon=polygon,
+                        keypoints=keypoints,
                     )
                     predictions.append(pred)
             

@@ -442,7 +442,7 @@ class PlotDialog(QDialog):
         return item
 
     def _update_summary(self):
-        total = {"polygon": 0, "bbox": 0, "obb": 0}
+        total = {"polygon": 0, "bbox": 0, "obb": 0, "keypoints": 0}
         unlabeled = errors = 0
         for entry in self._entries:
             for key, n in lp.count_by_type(entry.annotations).items():
@@ -453,6 +453,8 @@ class PlotDialog(QDialog):
                 unlabeled += 1
         text = (f"{len(self._entries)} image(s): {total['polygon']} polygon(s), "
                 f"{total['bbox']} box(es), {total['obb']} oriented box(es)")
+        if total["keypoints"]:
+            text += f", {total['keypoints']} keypoint instance(s)"
         if unlabeled:
             text += f" · {unlabeled} without labels"
         if errors:
@@ -476,8 +478,10 @@ class PlotDialog(QDialog):
             image = read_image(entry.image_path)
             if image is None:
                 return None
+        skeletons = ({c.id: c.keypoints.skeleton for c in self._project.classes if c.keypoints}
+                     if self._project else {})
         return lp.render(image, entry.annotations, self._style(),
-                         self._class_colors, self._use_annotation_colors)
+                         self._class_colors, self._use_annotation_colors, skeletons)
 
     def _show_entry(self, row: int, keep_zoom: bool = False):
         self._update_buttons()

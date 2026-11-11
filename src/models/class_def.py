@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 from typing import Optional
 import colorsys
 
+from .keypoints import KeypointSchema
+
 
 # Default color palette for classes
 DEFAULT_COLORS = [
@@ -22,7 +24,9 @@ class ClassDefinition:
     color: str = ""
     hotkey: Optional[str] = None
     description: str = ""
-    
+    # Keypoints this class has (pose / landmarks); None = no keypoints
+    keypoints: Optional[KeypointSchema] = None
+
     def __post_init__(self):
         if not self.color:
             self.color = DEFAULT_COLORS[self.id % len(DEFAULT_COLORS)]

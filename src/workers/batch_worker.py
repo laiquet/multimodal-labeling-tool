@@ -4,9 +4,10 @@ shape to the next images). Results are plain dicts; the main window turns
 them into proposal annotations on the GUI thread.
 
 Prediction dict keys:
-    shape: "polygon" | "bbox"
+    shape: "polygon" | "bbox" | "keypoints"
     points: [(x, y), ...]        (polygon)
-    bbox: (x, y, w, h)           (bbox)
+    bbox: (x, y, w, h)           (bbox, keypoints)
+    keypoints: [(x, y, v), ...]  (keypoints; keypoint_names: model's names or None)
     class_id, class_name, confidence, mask_area (or None)
 """
 from typing import Callable, List, Optional, Tuple
@@ -70,7 +71,10 @@ def yolo_predictor(yolo_service):
         out = []
         for p in result.predictions:
             base = dict(class_id=p.class_id, class_name=p.class_name, confidence=p.confidence, mask_area=None)
-            if p.polygon and yolo_service.settings.output_type in ("polygon", "both"):
+            if p.keypoints is not None:  # Pose model
+                out.append(dict(shape="keypoints", bbox=p.bbox, keypoints=p.keypoints,
+                                keypoint_names=yolo_service.keypoint_names.get(p.class_id), **base))
+            elif p.polygon and yolo_service.settings.output_type in ("polygon", "both"):
                 out.append(dict(shape="polygon", points=p.polygon, **base))
             elif yolo_service.settings.output_type in ("bbox", "both"):
                 out.append(dict(shape="bbox", bbox=p.bbox, **base))

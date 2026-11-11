@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import List, Dict, Optional, Tuple
 from datetime import datetime
 
-from ..models import Project, ImageEntry, PolygonAnnotation, BBoxAnnotation, OBBAnnotation
+from ..models import Project, ImageEntry, PolygonAnnotation, BBoxAnnotation, OBBAnnotation, KeypointAnnotation
 
 
 class YOLOExporter:
@@ -483,26 +483,33 @@ class COCOExporter:
                 "categories": [],
             }
             
-            # Categories
+            from .keypoint_io import coco_category_fields, coco_keypoint_fields, ensure_image_size
+
+            # Categories (keypoint classes also list their keypoint names and skeleton)
             for c in project.classes:
-                coco["categories"].append({
+                category = {
                     "id": c.id,
                     "name": c.name,
                     "supercategory": "",
-                })
-            
+                }
+                if c.keypoints is not None:
+                    category.update(coco_category_fields(c.keypoints))
+                coco["categories"].append(category)
+
             # Images and annotations
             ann_id = 1
             for img_idx, image in enumerate(project.images):
                 img_id = img_idx + 1
-                
+                if image.labels:
+                    ensure_image_size(image)  # Images never opened have no size yet
+
                 coco["images"].append({
                     "id": img_id,
                     "file_name": image.filename,
                     "width": image.width,
                     "height": image.height,
                 })
-                
+
                 for ann in image.labels:
                     coco_ann = {
                         "id": ann_id,
@@ -510,8 +517,14 @@ class COCOExporter:
                         "category_id": ann.class_id,
                         "iscrowd": 0,
                     }
-                    
-                    if isinstance(ann, PolygonAnnotation):
+
+                    schema = project.keypoint_schema(ann.class_id)
+                    if isinstance(ann, KeypointAnnotation) and schema is not None:
+                        coco_ann["bbox"] = [ann.x, ann.y, ann.width, ann.height]
+                        coco_ann["area"] = ann.area
+                        coco_ann["segmentation"] = []
+                        coco_ann.update(coco_keypoint_fields(ann, schema, image.width, image.height))
+                    elif isinstance(ann, (PolygonAnnotation, OBBAnnotation)):
                         # Flatten polygon points
                         segmentation = []
                         for x, y in ann.points:

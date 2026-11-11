@@ -76,7 +76,11 @@ def assign_splits(images: Sequence[ImageEntry], ratios: Sequence[int],
     return result
 
 
-def exportable_images(project: Project, include_unlabeled: bool) -> List[ImageEntry]:
+def exportable_images(project: Project, include_unlabeled: bool, fmt: str = "") -> List[ImageEntry]:
+    """Images to export: those with labels (keypoint instances for 'pose'), or all."""
+    if fmt == "pose":
+        from .keypoint_io import keypoint_instances
+        return [img for img in project.images if include_unlabeled or keypoint_instances(img)]
     return [img for img in project.images
             if include_unlabeled or img.labels]
 
@@ -117,15 +121,22 @@ def existing_dataset_dirs(output_dir: str, fmt: str) -> List[str]:
 
 def export_split(project: Project, output_dir: str, fmt: str,
                  settings: SplitSettings,
-                 progress: Optional[ProgressCallback] = None) -> Dict[str, int]:
+                 progress: Optional[ProgressCallback] = None,
+                 pose_options=None) -> Dict[str, int]:
     """
     Copy images and write labels into train/val/test folders.
 
-    fmt: 'detect', 'segment', 'obb' (YOLO) or 'sam2'.
+    fmt: 'detect', 'segment', 'obb', 'pose' (YOLO) or 'sam2'.
+    pose_options: keypoint_io.PoseExportOptions for 'pose' (default x, y, visibility).
     Returns the number of images written per split.
-    Raises ExportCancelled if progress() returns False.
+    Raises ExportCancelled if progress() returns False, ValueError when the
+    keypoint schemas can't form one pose dataset.
     """
-    images = exportable_images(project, settings.include_unlabeled)
+    pose = None
+    if fmt == "pose":
+        from .keypoint_io import YoloPoseConfig, PoseExportOptions
+        pose = YoloPoseConfig.build(project, pose_options or PoseExportOptions())
+    images = exportable_images(project, settings.include_unlabeled, fmt)
     splits = assign_splits(images, settings.ratios, settings.seed)
     stems = _unique_stems(images)
     out = Path(output_dir)
@@ -160,8 +171,8 @@ def export_split(project: Project, output_dir: str, fmt: str,
                     json.dump(data, f, indent=2)
             else:
                 # Images without annotations get an empty label file (background)
-                YOLOExporter.write_label_file(label_dir / (stem + ".txt"),
-                                              YOLOExporter.label_lines(image, fmt))
+                lines = pose.label_lines(image) if pose else YOLOExporter.label_lines(image, fmt)
+                YOLOExporter.write_label_file(label_dir / (stem + ".txt"), lines)
 
             done += 1
             if progress and progress(done, total) is False:
@@ -172,7 +183,11 @@ def export_split(project: Project, output_dir: str, fmt: str,
         yaml_splits = {name: f"{SPLIT_DIRS[name]}/images" for name, c in counts.items() if c}
         # YOLO training requires a val set; fall back to train if it is empty
         yaml_splits.setdefault("val", yaml_splits.get("train", "train/images"))
-        YOLOExporter._write_classes(project, out, yaml_splits)
+        if pose:
+            pose.write_yaml(out / "data.yaml", yaml_splits)
+            (out / "classes.txt").write_text("".join(f"{n}\n" for n in pose.names), encoding="utf-8")
+        else:
+            YOLOExporter._write_classes(project, out, yaml_splits)
     _write_split_lists(out, splits, stems)
     return counts
 

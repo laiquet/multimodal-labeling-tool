@@ -11,10 +11,12 @@ from typing import Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
-from ..models import PolygonAnnotation, OBBAnnotation, LabelStatus
+from ..models import PolygonAnnotation, OBBAnnotation, KeypointAnnotation, LabelStatus
 
 
 def annotation_type(ann) -> str:
+    if isinstance(ann, KeypointAnnotation):
+        return "keypoints"
     if isinstance(ann, OBBAnnotation):
         return "obb"
     if isinstance(ann, PolygonAnnotation):

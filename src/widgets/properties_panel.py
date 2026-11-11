@@ -8,7 +8,9 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, Signal
 
 from typing import Optional, List, Union
-from ..models import PolygonAnnotation, BBoxAnnotation, OBBAnnotation, AnnotationSource, ClassDefinition
+from ..models import (
+    PolygonAnnotation, BBoxAnnotation, OBBAnnotation, KeypointAnnotation, AnnotationSource, ClassDefinition,
+)
 
 
 class PropertiesPanel(QWidget):
@@ -137,6 +139,8 @@ class PropertiesPanel(QWidget):
         elif isinstance(annotation, OBBAnnotation):
             self._type_label.setText("Oriented Box")
             self._vertices_label.setText("-")
+        elif isinstance(annotation, KeypointAnnotation):
+            self._type_label.setText("Keypoints (box below)")
         else:
             self._type_label.setText("Bounding Box")
             self._vertices_label.setText("-")
@@ -178,6 +182,8 @@ class PropertiesPanel(QWidget):
         self._area_label.setText(f"{annotation.area:.1f} px²{mm2(annotation.area)}")
         if isinstance(annotation, PolygonAnnotation):
             self._vertices_label.setText(str(annotation.num_vertices))
+        elif isinstance(annotation, KeypointAnnotation):
+            self._vertices_label.setText(f"{annotation.num_labeled}/{len(annotation.keypoints)} keypoints")
 
         pixels = annotation.pixel_area(*self._image_size)
         if annotation.mask_area is not None:

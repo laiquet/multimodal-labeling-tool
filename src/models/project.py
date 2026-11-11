@@ -106,6 +106,11 @@ class Project:
                 return cls
         return None
     
+    def keypoint_schema(self, class_id: int):
+        """The class's KeypointSchema, or None when it has no keypoints."""
+        cls = self.get_class_by_id(class_id)
+        return cls.keypoints if cls else None
+
     def get_class_by_name(self, name: str) -> Optional[ClassDefinition]:
         for cls in self.classes:
             if cls.name.lower() == name.lower():

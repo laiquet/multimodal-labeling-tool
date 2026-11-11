@@ -24,6 +24,7 @@ TASKS = {  # task -> (label, export format, default starting weights)
     "segment": ("Segmentation (polygons)", "segment", "yolo11n-seg.pt"),
     "detect": ("Detection (boxes)", "detect", "yolo11n.pt"),
     "obb": ("Oriented boxes", "obb", "yolo11n-obb.pt"),
+    "pose": ("Pose / keypoints", "pose", "yolo11n-pose.pt"),
 }
 
 
@@ -39,11 +40,9 @@ class TrainDialog(QDialog):
         self._best_weights = ""
 
         layout = QVBoxLayout(self)
-        n = len(exportable_images(project, include_unlabeled=False))
-        intro = QLabel(f"Trains on the {n} image(s) with labels in this project "
-                       "(70% train / 20% validation / 10% test). Proposals that weren't accepted are left out.")
-        intro.setWordWrap(True)
-        layout.addWidget(intro)
+        self._intro = QLabel()
+        self._intro.setWordWrap(True)
+        layout.addWidget(self._intro)
 
         form = QFormLayout()
         self._task_combo = QComboBox()
@@ -105,7 +104,6 @@ class TrainDialog(QDialog):
         buttons.addStretch()
         self._start_btn = QPushButton("Start Training")
         self._start_btn.setDefault(True)
-        self._start_btn.setEnabled(n > 0)
         self._start_btn.clicked.connect(self._start)
         buttons.addWidget(self._start_btn)
         self._stop_btn = QPushButton("Stop")
@@ -119,7 +117,18 @@ class TrainDialog(QDialog):
         self._task_changed()
 
     def _task_changed(self):
-        self._model_edit.setText(TASKS[self._task_combo.currentData()][2])
+        task = self._task_combo.currentData()
+        self._model_edit.setText(TASKS[task][2])
+        n = len(exportable_images(self._project, include_unlabeled=False, fmt=TASKS[task][1]))
+        what = "keypoint instances" if task == "pose" else "labels"
+        text = (f"Trains on the {n} image(s) with {what} in this project "
+                "(70% train / 20% validation / 10% test). Proposals that weren't accepted are left out.")
+        if task == "pose":
+            text += (" Keypoints are exported as x, y, visibility; every keypoint class needs the same "
+                     "number of keypoints.")
+        self._intro.setText(text)
+        if self._process is None or self._process.state() == QProcess.NotRunning:
+            self._start_btn.setEnabled(n > 0)
 
     def _browse_model(self):
         path, _ = QFileDialog.getOpenFileName(self, "Starting Weights", "", "Model Files (*.pt)")
@@ -143,7 +152,7 @@ class TrainDialog(QDialog):
         dataset_dir = out / f"dataset_{run_name}"
 
         # 1. Export the dataset
-        images = exportable_images(self._project, include_unlabeled=False)
+        images = exportable_images(self._project, include_unlabeled=False, fmt=TASKS[task][1])
         progress = QProgressDialog("Exporting dataset...", "Cancel", 0, len(images), self)
         progress.setWindowModality(Qt.WindowModal)
 

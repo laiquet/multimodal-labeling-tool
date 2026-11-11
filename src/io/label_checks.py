@@ -7,7 +7,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import List, Optional
 
-from ..models import LabelStatus
+from ..models import LabelStatus, KeypointAnnotation
 from .measure import is_plotted
 from .shape_ops import iou, greedy_match
 
@@ -39,6 +39,28 @@ def _image_size(image):
             return im.size
     except Exception:
         return 0, 0
+
+
+def _keypoint_issues(ann, schema, label: str, index: int, name: str, tol: float) -> List[Issue]:
+    """Keypoint instances: schema present and matching, points labeled and inside the box."""
+    if schema is None:
+        return [Issue("No keypoint schema", f"{label}: the class has no keypoint schema", index, name, ann.id, "error")]
+    issues = []
+    if len(ann.keypoints) != schema.num_keypoints:
+        issues.append(Issue("Keypoint count", f"{label}: {len(ann.keypoints)} keypoints, the schema has "
+                            f"{schema.num_keypoints}", index, name, ann.id, "error"))
+    labeled = [k for k in ann.keypoints if k.labeled]
+    if not labeled:
+        issues.append(Issue("No keypoints", f"{label}: no keypoints placed", index, name, ann.id))
+    elif len(labeled) < len(ann.keypoints):
+        issues.append(Issue("Missing keypoints", f"{label}: {len(ann.keypoints) - len(labeled)} of "
+                            f"{len(ann.keypoints)} keypoints not labeled", index, name, ann.id, "info"))
+    outside = [k for k in labeled if not (ann.x - tol <= k.x <= ann.x + ann.width + tol
+                                          and ann.y - tol <= k.y <= ann.y + ann.height + tol)]
+    if outside:
+        issues.append(Issue("Keypoint outside box", f"{label}: {len(outside)} keypoint(s) outside the box",
+                            index, name, ann.id))
+    return issues
 
 
 def run_checks(project, settings: CheckSettings = CheckSettings()) -> List[Issue]:
@@ -78,6 +100,9 @@ def run_checks(project, settings: CheckSettings = CheckSettings()) -> List[Issue
                 if min(xs) < -tol or min(ys) < -tol or max(xs) > width + tol or max(ys) > height + tol:
                     issues.append(Issue("Outside image", f"{label} extends past the image edge",
                                         index, name, ann.id))
+            if isinstance(ann, KeypointAnnotation):
+                issues.extend(_keypoint_issues(ann, project.keypoint_schema(ann.class_id), label,
+                                               index, name, tol))
 
         # Duplicates: same class, (almost) the same shape
         for i, j, overlap in greedy_match(labels, labels, lambda a, b: 0.0 if a is b else iou(a, b),

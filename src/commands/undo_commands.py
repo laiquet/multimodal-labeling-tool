@@ -180,6 +180,57 @@ class DeleteBBoxCommand(QUndoCommand):
         self.update_callback("create_bbox", self.annotation)
 
 
+class CreateKeypointsCommand(CreateBBoxCommand):
+    """Create a keypoint instance (handled like a box: the scene draws its points too)."""
+
+    def __init__(self, annotation, update_callback: Callable):
+        super().__init__(annotation, update_callback)
+        self.setText("Create keypoint instance")
+
+
+class DeleteKeypointsCommand(DeleteBBoxCommand):
+    """Delete a keypoint instance."""
+
+    def __init__(self, annotation, update_callback: Callable):
+        super().__init__(annotation, update_callback)
+        self.setText("Delete keypoint instance")
+
+
+class KeypointSchemaCommand(QUndoCommand):
+    """
+    Undo/redo a change to a class's keypoint schema together with the
+    instances it remapped. Already applied when pushed.
+
+    instances: [(annotation, keypoints_before, keypoints_after)] snapshots
+    (tuples of (x, y, visibility)).
+    """
+
+    def __init__(self, class_def, before, after, instances: list, apply_callback: Callable,
+                 text: str = "Edit keypoint schema"):
+        super().__init__(text)
+        self.class_def = class_def
+        self.before = before
+        self.after = after
+        self.instances = instances
+        self.apply_callback = apply_callback
+        self._applied = True
+
+    def redo(self):
+        if self._applied:
+            self._applied = False
+            return
+        self.class_def.keypoints = self.after
+        for ann, _, after in self.instances:
+            ann.restore_keypoints(after)
+        self.apply_callback(self.class_def)
+
+    def undo(self):
+        self.class_def.keypoints = self.before
+        for ann, before, _ in self.instances:
+            ann.restore_keypoints(before)
+        self.apply_callback(self.class_def)
+
+
 class CreateOBBCommand(QUndoCommand):
     """Command to create an oriented bounding box."""
     

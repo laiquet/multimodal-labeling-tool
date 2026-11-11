@@ -11,7 +11,8 @@ from datetime import datetime
 
 from ..models import (
     Project, ImageEntry, PolygonAnnotation, BBoxAnnotation, OBBAnnotation,
-    ClassDefinition, AnnotationSource, LabelStatus
+    ClassDefinition, AnnotationSource, LabelStatus,
+    Keypoint, KeypointSchema, KeypointAnnotation,
 )
 
 
@@ -289,22 +290,27 @@ class ProjectIO:
     
     @classmethod
     def _serialize_class(cls, class_def: ClassDefinition) -> dict:
-        return {
+        data = {
             "id": class_def.id,
             "name": class_def.name,
             "color": class_def.color,
             "hotkey": class_def.hotkey,
             "description": class_def.description,
         }
-    
+        if class_def.keypoints is not None:
+            data["keypoints"] = class_def.keypoints.to_dict()
+        return data
+
     @classmethod
     def _deserialize_class(cls, data: dict) -> ClassDefinition:
+        keypoints = data.get("keypoints")
         return ClassDefinition(
             id=data["id"],
             name=data["name"],
             color=data.get("color", ""),
             hotkey=data.get("hotkey"),
             description=data.get("description", ""),
+            keypoints=KeypointSchema.from_dict(keypoints) if keypoints else None,
         )
     
     @classmethod
@@ -365,6 +371,15 @@ class ProjectIO:
         elif isinstance(ann, OBBAnnotation):
             base["type"] = "obb"
             base["points"] = ann.points
+        elif isinstance(ann, KeypointAnnotation):
+            # Box fields first: older versions of the app read this as a plain box
+            base["type"] = "keypoints"
+            base["x"] = ann.x
+            base["y"] = ann.y
+            base["width"] = ann.width
+            base["height"] = ann.height
+            base["keypoints"] = [[k.x, k.y, k.visibility] for k in ann.keypoints]
+            base["auto_box"] = ann.auto_box
         else:
             base["type"] = "bbox"
             base["x"] = ann.x
@@ -417,7 +432,7 @@ class ProjectIO:
                 points=[tuple(p) for p in data["points"]],
             )
         else:
-            return BBoxAnnotation(
+            fields = dict(
                 id=data["id"],
                 class_id=data["class_id"],
                 class_name=data["class_name"],
@@ -438,3 +453,10 @@ class ProjectIO:
                 width=data["width"],
                 height=data["height"],
             )
+            if data.get("type") == "keypoints":
+                return KeypointAnnotation(
+                    keypoints=[Keypoint(float(x), float(y), int(v)) for x, y, v in data.get("keypoints", [])],
+                    auto_box=data.get("auto_box", True),
+                    **fields,
+                )
+            return BBoxAnnotation(**fields)

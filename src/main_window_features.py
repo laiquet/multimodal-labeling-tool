@@ -26,10 +26,12 @@ from .commands import (
     CreatePolygonCommand, DeletePolygonCommand, CreateBBoxCommand, DeleteBBoxCommand,
     CreateOBBCommand, DeleteOBBCommand, EditGeometryCommand, SetTrackIdsCommand,
     AcceptAllProposalsCommand, RejectAllProposalsCommand,
+    CreateKeypointsCommand, DeleteKeypointsCommand,
 )
 from .io import shape_ops, tracking
 from .models import (
     PolygonAnnotation, BBoxAnnotation, OBBAnnotation, LabelStatus, AnnotationSource, ClassDefinition,
+    KeypointAnnotation, Keypoint,
 )
 from .tools import ToolType
 
@@ -62,6 +64,7 @@ class FeaturesMixin:
         self._add_action(convert, "To Bounding Box", lambda: self._convert_selected(shape_ops.to_bbox))
         self._add_action(convert, "To Oriented Box", lambda: self._convert_selected(shape_ops.to_obb))
         self._add_action(convert, "To Polygon", lambda: self._convert_selected(shape_ops.to_polygon))
+        self._add_action(convert, "To Keypoint Instance", self._convert_selected_to_keypoints)
         e.addSeparator()
         self._add_action(e, "Link Object IDs from Previous Image", self._link_ids_from_previous, "Ctrl+Shift+L")
 
@@ -162,6 +165,7 @@ class FeaturesMixin:
     def _on_selection_changed_features(self, ann):
         if self._current_tool is self._tools[ToolType.BRUSH]:
             self._tools[ToolType.BRUSH].set_target(ann)
+        self._on_selection_changed_keypoints(ann)
 
     def _schedule_images_refresh(self):
         if hasattr(self, "_images_refresh_timer"):
@@ -197,12 +201,14 @@ class FeaturesMixin:
 
     def _create_command(self, ann):
         cls = (CreateOBBCommand if isinstance(ann, OBBAnnotation) else
-               CreatePolygonCommand if isinstance(ann, PolygonAnnotation) else CreateBBoxCommand)
+               CreatePolygonCommand if isinstance(ann, PolygonAnnotation) else
+               CreateKeypointsCommand if isinstance(ann, KeypointAnnotation) else CreateBBoxCommand)
         return cls(ann, self._handle_command)
 
     def _delete_command(self, ann):
         cls = (DeleteOBBCommand if isinstance(ann, OBBAnnotation) else
-               DeletePolygonCommand if isinstance(ann, PolygonAnnotation) else DeleteBBoxCommand)
+               DeletePolygonCommand if isinstance(ann, PolygonAnnotation) else
+               DeleteKeypointsCommand if isinstance(ann, KeypointAnnotation) else DeleteBBoxCommand)
         return cls(ann, self._handle_command)
 
     def _selected_annotation(self):
@@ -222,7 +228,9 @@ class FeaturesMixin:
 
     @staticmethod
     def _geometry_snapshot(ann) -> dict:
-        if isinstance(ann, BBoxAnnotation):
+        if isinstance(ann, KeypointAnnotation):
+            geom = (ann.x, ann.y, ann.width, ann.height, ann.keypoints_snapshot(), ann.auto_box)
+        elif isinstance(ann, BBoxAnnotation):
             geom = (ann.x, ann.y, ann.width, ann.height)
         else:
             geom = list(ann.points)
@@ -230,7 +238,10 @@ class FeaturesMixin:
 
     def _apply_geometry(self, ann, snapshot: dict):
         """Restore a snapshot (undo/redo); the annotation may be on another image."""
-        if isinstance(ann, BBoxAnnotation):
+        if isinstance(ann, KeypointAnnotation):
+            ann.x, ann.y, ann.width, ann.height, keypoints, ann.auto_box = snapshot["geom"]
+            ann.restore_keypoints(keypoints)
+        elif isinstance(ann, BBoxAnnotation):
             ann.x, ann.y, ann.width, ann.height = snapshot["geom"]
         else:
             ann.points = list(snapshot["geom"])
@@ -243,6 +254,7 @@ class FeaturesMixin:
             if ann.id == self._selected_annotation_id:
                 self._scene._show_vertex_handles(ann)
                 self._properties_panel.refresh_geometry()
+            self._after_keypoints_changed(ann)
         self._update_save_state(clean=False)
 
     def _record_geometry_edit(self, ann, before: dict, text: str):
@@ -260,7 +272,8 @@ class FeaturesMixin:
         before = self._drag_before.pop(ann_id, None)
         ann = self._project.current_image.get_annotation(ann_id) if self._project and self._project.current_image else None
         if ann and before:
-            self._record_geometry_edit(ann, before, "Move vertex")
+            moved_point = isinstance(ann, KeypointAnnotation) and before["geom"][4] != ann.keypoints_snapshot()
+            self._record_geometry_edit(ann, before, "Move keypoint" if moved_point else "Move vertex")
 
     # ------------------------------------------------------------------
     # Brush
@@ -498,6 +511,11 @@ class FeaturesMixin:
                           model_name=model_name, mask_area=p.get("mask_area"), track_id=track_id)
             if p["shape"] == "polygon":
                 ann = PolygonAnnotation(points=list(p["points"]), **fields)
+            elif p["shape"] == "keypoints":
+                x, y, w, h = p["bbox"]
+                ann = KeypointAnnotation(x=x, y=y, width=w, height=h, auto_box=False,
+                                         keypoints=[Keypoint(*k) for k in p["keypoints"]], **fields)
+                self._fit_instance_to_schema(ann, p.get("keypoint_names"))
             else:
                 x, y, w, h = p["bbox"]
                 ann = BBoxAnnotation(x=x, y=y, width=w, height=h, **fields)
@@ -543,6 +561,10 @@ class FeaturesMixin:
         ann = self._selected_annotation()
         if ann is None:
             QMessageBox.information(self, "Propagate", "Select the shape to follow first.")
+            return
+        if isinstance(ann, KeypointAnnotation):
+            QMessageBox.information(self, "Propagate", "SAM follows outlines, not keypoints: select a polygon "
+                                    "or box. (Keypoints can be copied with Edit → Copy Labels from Previous Image.)")
             return
         remaining = len(self._project.images) - self._project.current_image_index - 1
         if remaining <= 0:

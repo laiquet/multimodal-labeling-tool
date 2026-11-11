@@ -16,16 +16,20 @@ from typing import Optional
 from .canvas import CanvasView, CanvasScene
 from .tools import (
     BaseTool, ToolType, SelectTool, PanTool,
-    PolygonTool, SmartPolygonTool, BBoxTool, OBBTool, AlignTool, BrushTool, CalibrateTool
+    PolygonTool, SmartPolygonTool, BBoxTool, OBBTool, AlignTool, BrushTool, CalibrateTool, KeypointTool
 )
 from .main_window_features import FeaturesMixin
+from .main_window_keypoints import KeypointsMixin
 from .widgets import ClassPanel, AnnotationPanel, PropertiesPanel
 from .widgets.sam_settings_dialog import SamSettingsDialog
 from .widgets.yolo_panel import YoloPanel
 from .widgets.data_generator_dialog import DataGeneratorDialog
 from .widgets.straighten_dialog import StraightenDialog
 from .widgets.split_dialog import SplitDialog
-from .models import Project, ImageEntry, PolygonAnnotation, BBoxAnnotation, OBBAnnotation, LabelStatus, AnnotationSource, ClassDefinition
+from .models import (
+    Project, ImageEntry, PolygonAnnotation, BBoxAnnotation, OBBAnnotation, LabelStatus, AnnotationSource,
+    ClassDefinition, KeypointAnnotation, Keypoint,
+)
 from .io import ProjectIO, YOLOExporter, COCOExporter, SAM2Exporter
 from .io.dataset_split import (
     SplitSettings, DEFAULT_RATIOS, export_split, existing_dataset_dirs, ExportCancelled,
@@ -46,7 +50,7 @@ from .commands import (
 )
 
 
-class MainWindow(FeaturesMixin, QMainWindow):
+class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
     """
     Main application window.
     """
@@ -104,6 +108,7 @@ class MainWindow(FeaturesMixin, QMainWindow):
         # Connect signals
         self._connect_signals()
         self._connect_feature_signals()
+        self._connect_keypoint_signals()
 
         # Restore state
         self._restore_feature_state()
@@ -133,6 +138,7 @@ class MainWindow(FeaturesMixin, QMainWindow):
             ToolType.ALIGN: AlignTool(self),
             ToolType.BRUSH: BrushTool(self),
             ToolType.CALIBRATE: CalibrateTool(self),
+            ToolType.KEYPOINT: KeypointTool(self),
         }
         
         for tool in self._tools.values():
@@ -195,7 +201,8 @@ class MainWindow(FeaturesMixin, QMainWindow):
         
         # Import submenu
         import_menu = file_menu.addMenu("Import")
-        
+        self._import_menu = import_menu
+
         import_yolo = import_menu.addAction("YOLO Labels...")
         import_yolo.triggered.connect(self._import_yolo_labels)
         
@@ -307,6 +314,7 @@ class MainWindow(FeaturesMixin, QMainWindow):
 
         # Review, Measure and the other added entries
         self._setup_feature_menus()
+        self._setup_keypoint_menus()
 
     def _setup_toolbar(self):
         """Setup the left toolbar."""
@@ -324,6 +332,7 @@ class MainWindow(FeaturesMixin, QMainWindow):
             (ToolType.SAM3_INTERACTIVE, "Smart (SAM 3)", "Shift+S"),
             (ToolType.BBOX, "BBox", "B"),
             (ToolType.OBB, "OBB", "O"),
+            (ToolType.KEYPOINT, "Keypoints", "K"),
             (ToolType.ALIGN, "Align", "L"),
             (ToolType.BRUSH, "Brush", "E"),
         ]
@@ -410,9 +419,13 @@ class MainWindow(FeaturesMixin, QMainWindow):
         self._sam3_panel.accept_all_requested.connect(self._accept_all_proposals)
         self._sam3_panel.reject_all_requested.connect(self._reject_all_proposals)
         
-        # Stack docks as tabs (Annotations, Properties, YOLO, SAM3)
+        # Keypoints of the selected instance
+        self._setup_keypoint_dock(dock_features)
+
+        # Stack docks as tabs (Annotations, Properties, Keypoints, YOLO, SAM3)
         self.tabifyDockWidget(self._annotation_dock, self._properties_dock)
-        self.tabifyDockWidget(self._properties_dock, self._yolo_dock)
+        self.tabifyDockWidget(self._properties_dock, self._keypoint_dock)
+        self.tabifyDockWidget(self._keypoint_dock, self._yolo_dock)
         self.tabifyDockWidget(self._yolo_dock, self._sam3_dock)
         self._annotation_dock.raise_()
         
@@ -422,6 +435,7 @@ class MainWindow(FeaturesMixin, QMainWindow):
         view_menu.addAction(self._class_dock.toggleViewAction())
         view_menu.addAction(self._annotation_dock.toggleViewAction())
         view_menu.addAction(self._properties_dock.toggleViewAction())
+        view_menu.addAction(self._keypoint_dock.toggleViewAction())
         view_menu.addAction(self._yolo_dock.toggleViewAction())
         view_menu.addAction(self._sam3_dock.toggleViewAction())
 
@@ -572,6 +586,11 @@ class MainWindow(FeaturesMixin, QMainWindow):
             self._ensure_sam3_interactive_loaded()
         elif tool_type == ToolType.BRUSH:
             self._tools[ToolType.BRUSH].set_target(self._selected_annotation())
+        elif tool_type == ToolType.KEYPOINT:
+            # Continue the selected instance, if one is selected
+            self._tools[ToolType.KEYPOINT].set_target(self._selected_annotation())
+            self._keypoint_dock.show()
+            self._keypoint_dock.raise_()
     
     # Project handling
     def _new_project(self):
@@ -1014,8 +1033,10 @@ class MainWindow(FeaturesMixin, QMainWindow):
             for ann in img.annotations:
                 used_class_ids.add(ann.class_id)
         
-        # Find orphaned classes
-        orphaned = [c for c in self._project.classes if c.id not in used_class_ids]
+        # Find orphaned classes (a class with a keypoint schema is kept: the schema is work too)
+        orphaned = [c for c in self._project.classes
+                    if c.id not in used_class_ids and c.keypoints is None]
+        used_class_ids |= {c.id for c in self._project.classes if c.keypoints is not None}
         if not orphaned:
             return
         
@@ -1115,6 +1136,8 @@ class MainWindow(FeaturesMixin, QMainWindow):
                 ann.y = min(new_y, new_b)
                 ann.width = abs(new_r - new_x)
                 ann.height = abs(new_b - new_y)
+                if isinstance(ann, KeypointAnnotation):
+                    ann.auto_box = False  # The user sized the box: it stops following the points
                 ann.touch()
                 self._project.current_image.dirty = True
                 self._update_save_state(clean=False)
@@ -1256,9 +1279,12 @@ class MainWindow(FeaturesMixin, QMainWindow):
         if self._selected_annotation_id:
             ann = self._project.current_image.get_annotation(self._selected_annotation_id)
             if ann:
+                old_class_id = ann.class_id
                 ann.class_id = class_id
                 ann.class_name = name
                 ann.color = color
+                if old_class_id != class_id:
+                    self._remap_instance_to_class(ann, old_class_id)
                 ann.touch()
                 
                 # Update scene visual
@@ -1272,6 +1298,7 @@ class MainWindow(FeaturesMixin, QMainWindow):
                 # Refresh panels
                 self._annotation_panel.set_annotations(self._project.current_image.annotations)
                 self._properties_panel.set_annotation(ann)
+                self._on_selection_changed_keypoints(ann)
                 self._update_save_state(clean=False)
                 return
         
@@ -1387,18 +1414,19 @@ class MainWindow(FeaturesMixin, QMainWindow):
         """Export to YOLO segmentation format."""
         self._export_with_split("Export YOLO Segmentation", "segment")
     
-    def _export_with_split(self, title: str, fmt: str):
+    def _export_with_split(self, title: str, fmt: str, pose_options=None):
         """Ask for train/val/test split, then export images + labels per split."""
         if not self._project or not self._project.images:
             QMessageBox.information(self, title, "No images to export.")
             return
-        
+
         # Commit in-progress tool work (e.g. pending SAM mask) so it is exported
         if self._current_tool:
             self._current_tool.on_image_changing()
-        
+
+        from .io.dataset_split import exportable_images
         num_total = len(self._project.images)
-        num_labeled = sum(1 for img in self._project.images if img.annotations)
+        num_labeled = len(exportable_images(self._project, False, fmt))
         
         try:
             ratios = tuple(int(v) for v in self._settings.value(
@@ -1451,7 +1479,7 @@ class MainWindow(FeaturesMixin, QMainWindow):
             return not progress.wasCanceled()
         
         try:
-            counts = export_split(self._project, path, fmt, settings, on_progress)
+            counts = export_split(self._project, path, fmt, settings, on_progress, pose_options=pose_options)
         except ExportCancelled:
             progress.close()
             QMessageBox.information(self, title, "Export cancelled (partially written files remain).")
@@ -1474,7 +1502,17 @@ class MainWindow(FeaturesMixin, QMainWindow):
         """Export to COCO JSON."""
         if not self._project:
             return
-        
+
+        # With keypoint instances, show what will happen to them first
+        from .io.keypoint_io import keypoint_instances
+        if any(keypoint_instances(img) for img in self._project.images):
+            from .widgets.keypoint_widgets import PoseExportDialog
+            self._commit_tool_work()
+            dialog = PoseExportDialog(self._project, "coco", self)
+            dialog.issue_activated.connect(self._go_to_image_by_name)
+            if dialog.exec() != PoseExportDialog.Accepted:
+                return
+
         path, _ = QFileDialog.getSaveFileName(
             self, "Export COCO JSON", "", "JSON Files (*.json)"
         )
@@ -2184,8 +2222,28 @@ class MainWindow(FeaturesMixin, QMainWindow):
         for pred in yolo_result.predictions:
             # Map model class to project class
             project_class = self._map_yolo_class(pred.class_id, pred.class_name)
-            
-            if pred.polygon and self._yolo_settings.output_type in ("polygon", "both"):
+
+            if pred.keypoints is not None:
+                # Pose model: a keypoint instance
+                x, y, w, h = pred.bbox
+                ann = KeypointAnnotation(
+                    class_id=project_class[0],
+                    class_name=project_class[1],
+                    color=project_class[2],
+                    source=AnnotationSource.YOLO,
+                    label_status=LabelStatus.PROPOSED,
+                    confidence=pred.confidence,
+                    model_name=yolo_result.model_name,
+                    weights_hash=yolo_result.weights_hash,
+                    inference_settings=yolo_result.inference_settings,
+                    x=x, y=y, width=w, height=h, auto_box=False,
+                    keypoints=[Keypoint(*k) for k in pred.keypoints],
+                )
+                self._fit_instance_to_schema(ann, self._yolo_service.keypoint_names.get(pred.class_id))
+                image.add_annotation(ann)
+                self._scene.add_bbox(ann)
+
+            elif pred.polygon and self._yolo_settings.output_type in ("polygon", "both"):
                 # Create polygon annotation
                 ann = PolygonAnnotation(
                     class_id=project_class[0],

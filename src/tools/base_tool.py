@@ -20,6 +20,7 @@ class ToolType(Enum):
     ALIGN = auto()
     BRUSH = auto()
     CALIBRATE = auto()
+    KEYPOINT = auto()
 
 
 class BaseTool(QObject):

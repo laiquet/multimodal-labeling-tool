@@ -10,7 +10,7 @@ from typing import Optional, Tuple
 import cv2
 import numpy as np
 
-from ..models import PolygonAnnotation, BBoxAnnotation, OBBAnnotation
+from ..models import PolygonAnnotation, BBoxAnnotation, OBBAnnotation, KeypointAnnotation, Keypoint
 
 
 def _base_fields(ann) -> dict:
@@ -41,6 +41,16 @@ def to_obb(ann) -> OBBAnnotation:
 def to_polygon(ann) -> PolygonAnnotation:
     """Polygon with the same outline (boxes become 4-point polygons)."""
     return PolygonAnnotation(points=list(ann.outline()), mask_area=ann.mask_area, **_base_fields(ann))
+
+
+def to_keypoints(ann, schema) -> KeypointAnnotation:
+    """
+    Keypoint instance with the shape's bounding box and no keypoints placed
+    yet (all 'not labeled'), ready for the Keypoints tool.
+    """
+    x0, y0, x1, y1 = bounds(ann)
+    return KeypointAnnotation(x=x0, y=y0, width=x1 - x0, height=y1 - y0, auto_box=False,
+                              keypoints=[Keypoint() for _ in schema.names], **_base_fields(ann))
 
 
 def duplicate(ann):

@@ -17,8 +17,9 @@ import cv2
 import numpy as np
 
 from ..models import (
-    ImageEntry, PolygonAnnotation, BBoxAnnotation, OBBAnnotation,
+    ImageEntry, PolygonAnnotation, BBoxAnnotation, OBBAnnotation, KeypointAnnotation, OCCLUDED,
 )
+from ..models.keypoints import keypoint_color
 from ..models.class_def import DEFAULT_COLORS
 from .exporters import YOLOExporter, SAM2Exporter
 from .image_transform import encode_image
@@ -143,9 +144,11 @@ def _load_sam2_json(label_path: str, names: Optional[List[str]]) -> list:
 
 
 def count_by_type(annotations) -> Dict[str, int]:
-    counts = {"polygon": 0, "bbox": 0, "obb": 0}
+    counts = {"polygon": 0, "bbox": 0, "obb": 0, "keypoints": 0}
     for ann in annotations:
-        if isinstance(ann, OBBAnnotation):
+        if isinstance(ann, KeypointAnnotation):
+            counts["keypoints"] += 1
+        elif isinstance(ann, OBBAnnotation):
             counts["obb"] += 1
         elif isinstance(ann, PolygonAnnotation):
             counts["polygon"] += 1
@@ -200,11 +203,13 @@ def _outline(ann) -> Optional[np.ndarray]:
 
 def render(image: np.ndarray, annotations, style: PlotStyle = PlotStyle(),
            class_colors: Optional[Dict[int, str]] = None,
-           use_annotation_colors: bool = False) -> np.ndarray:
+           use_annotation_colors: bool = False, skeletons: Optional[Dict[int, list]] = None) -> np.ndarray:
     """
     Return a copy of `image` (8-bit BGR) with the annotations drawn on it.
     Colors come from `class_colors` by class id, or each annotation's own
     color when `use_annotation_colors` is set (project annotations).
+    Keypoint instances also get their points, and skeleton lines from
+    `skeletons` (class id -> [(a, b), ...]).
     """
     canvas = to_bgr8(image)
     h, w = canvas.shape[:2]
@@ -229,6 +234,10 @@ def render(image: np.ndarray, annotations, style: PlotStyle = PlotStyle(),
     for _, pts, bgr in shapes:
         cv2.polylines(canvas, [pts], True, bgr, thickness, lineType=cv2.LINE_AA)
 
+    for ann, _, bgr in shapes:
+        if isinstance(ann, KeypointAnnotation):
+            _draw_keypoints(canvas, ann, (skeletons or {}).get(ann.class_id, []), bgr, thickness)
+
     font_scale = max(0.4, max(h, w) / 1600)
     font_thickness = max(1, round(font_scale * 1.5))
     placed: List[Tuple[int, int, int, int]] = []  # Tags drawn so far
@@ -247,6 +256,25 @@ def render(image: np.ndarray, annotations, style: PlotStyle = PlotStyle(),
             _draw_label(canvas, text, pts, bgr, font_scale, font_thickness, placed)
 
     return canvas
+
+
+def _draw_keypoints(canvas: np.ndarray, ann, skeleton, bgr, thickness: int):
+    """Skeleton lines, then the points: filled = visible, ring = occluded."""
+    kps = ann.keypoints
+    as_int = lambda k: (int(round(k.x)), int(round(k.y)))
+    for a, b in skeleton:
+        if a < len(kps) and b < len(kps) and kps[a].labeled and kps[b].labeled:
+            cv2.line(canvas, as_int(kps[a]), as_int(kps[b]), bgr, thickness, cv2.LINE_AA)
+    radius = max(3, thickness * 2 + 1)
+    for i, kp in enumerate(kps):
+        if not kp.labeled:
+            continue
+        color = _hex_to_bgr(keypoint_color(i))
+        if kp.visibility == OCCLUDED:
+            cv2.circle(canvas, as_int(kp), radius, color, max(1, thickness), cv2.LINE_AA)
+        else:
+            cv2.circle(canvas, as_int(kp), radius, color, cv2.FILLED, cv2.LINE_AA)
+            cv2.circle(canvas, as_int(kp), radius, (0, 0, 0), 1, cv2.LINE_AA)
 
 
 def _dimension_line(canvas: np.ndarray, p1, p2, thickness: int, cap: int):

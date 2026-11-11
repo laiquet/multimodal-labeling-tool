@@ -17,4 +17,7 @@ from .undo_commands import (
     RotateImageCommand,
     EditGeometryCommand,
     SetTrackIdsCommand,
+    CreateKeypointsCommand,
+    DeleteKeypointsCommand,
+    KeypointSchemaCommand,
 )

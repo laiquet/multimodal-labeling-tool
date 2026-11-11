@@ -10,7 +10,7 @@ from PySide6.QtGui import QColor, QIcon, QPixmap
 
 from typing import List, Optional, Union
 from collections import Counter
-from ..models import PolygonAnnotation, BBoxAnnotation
+from ..models import PolygonAnnotation, BBoxAnnotation, OBBAnnotation, KeypointAnnotation
 
 
 class AnnotationPanel(QWidget):
@@ -82,6 +82,10 @@ class AnnotationPanel(QWidget):
             # Type icon
             if isinstance(ann, PolygonAnnotation):
                 type_str = f"Polygon ({ann.num_vertices}v)"
+            elif isinstance(ann, KeypointAnnotation):
+                type_str = f"Keypoints ({ann.num_labeled}/{len(ann.keypoints)})"
+            elif isinstance(ann, OBBAnnotation):
+                type_str = "OBB"
             else:
                 type_str = "BBox"
             item.setText(0, type_str)

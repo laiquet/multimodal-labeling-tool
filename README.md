@@ -16,9 +16,24 @@ A professional desktop image annotation tool built with PySide6, featuring manua
 - **Smart (SAM 3)** (Shift+S) — The same point/box workflow, powered by SAM3
 - **BBox Tool** (B) — Create bounding box annotations
 - **OBB Tool** (O) — Create oriented bounding box annotations
+- **Keypoints Tool** (K) — Place landmarks / pose keypoints in the order of the class's keypoint schema (see below)
 - **Brush** (E) — Paint into or erase from a polygon's mask to fix SAM results; the outline is retraced after each stroke
 - **Convert shapes** — Turn a selected mask into a box or oriented box (or a box into a polygon) via **Edit → Convert Selected Shape**
 - **Copy labels from the previous image** (Ctrl+Shift+V) — for image series that barely change
+
+### Keypoints (Landmarks / Pose)
+- **Keypoint schema per class** — names and order of the keypoints, left/right mirror partners (YOLO's `flip_idx`) and skeleton lines. Define it with **Keypoints → Keypoint Schema for Class** (Ctrl+K) or right-click a class → **Keypoint Schema**. Presets: COCO Person (17 keypoints) or copy another class's schema; **Pair Left/Right by Name** finds `left_*`/`right_*` (or `l_`/`r_`) twins
+- **Draw the skeleton on a real example** — the schema editor plots the class's keypoints on a labelled object (the selected one, or the most complete one in the project) over its image; click two keypoints to connect them, click a line to remove it, drag points out of each other's way. Without a labelled object yet, the keypoints are shown on a circle
+- **Skeleton template** — once every keypoint sits where it belongs on that plot, the layout is saved with the schema. With the Keypoints tool, **dragging a box around an object drops the whole skeleton into it** (dragging right-to-left drops it mirrored); then drag the points that are off. **Mirror** (Keypoints panel / menu) flips an instance, swapping left/right keypoints. The COCO Person preset comes with a template
+- **Instances** — each object is a box plus its keypoints, with its class and object ID; any number per image. The box follows the keypoints (with a margin) until you draw or resize it
+- **Visibility** per keypoint: *visible*, *occluded* (position estimated) or *not labeled* (missing) — the COCO / YOLO values 2 / 1 / 0
+- **Keypoints panel** — every keypoint of the selected instance with its position and visibility; change visibility, delete a point, or (re)place one with the next click; the next keypoint to place is marked ▶ and ringed in gold on the canvas
+- **Editing** — drag points (they keep their on-screen size at any zoom, so they stay precise when zoomed in), right-click a point for visibility / move / delete, resize the box by its corners; every change can be undone (Ctrl+Z)
+- **Schema changes keep your work** — renaming, reordering, adding or removing keypoints updates the existing instances (undoable); changing an instance's class keeps the keypoints with the same names
+- **Convert** a box, polygon or oriented box into a keypoint instance (**Edit → Convert Selected Shape → To Keypoint Instance**), e.g. to add keypoints to YOLO detections
+- **Exports**: YOLO Pose (`x y` or `x y visibility`, `kpt_shape`, `flip_idx`, `kpt_names`, train/val/test split), COCO keypoints, CVAT XML 1.1 (skeletons), Datumaro, and plain JSON / CSV (pixel coordinates, names, visibility, image size, instance and object IDs). A check runs before each export: errors (e.g. classes with different keypoint counts for YOLO) block it, warnings (points outside the image or box, instances without points, missing points in the `x y` format) are listed and double-click to the image
+- **YOLO pose models** — **Data → Train YOLO → Pose / keypoints** trains one; its predictions (YOLO panel or Batch Auto-Label) come back as keypoint proposals; **File → Import → YOLO Pose Labels** reads existing pose labels
+- Keypoints are drawn in **Plot Labeled Images** and checked by **Review → Check Labels** (no schema, wrong count, no / missing points, points outside the box), and they rotate with the image
 
 ### SAM2 Integration (Point/Box Prompts)
 - Automatic SAM model type detection (vit_h, vit_l, vit_b)
@@ -64,7 +79,7 @@ A professional desktop image annotation tool built with PySide6, featuring manua
 - **Object IDs** — **Edit → Link Object IDs from Previous Image** (Ctrl+Shift+L) gives the same object (e.g. one fish) the same ID across images; editable in the Properties panel
 
 ### Training
-- **Data → Train YOLO** — exports a train/val/test split of the accepted labels, trains an Ultralytics YOLO model (segmentation, detection or oriented boxes) in a separate process with a live log, and hands the trained model to the YOLO panel for the next round of auto-labelling
+- **Data → Train YOLO** — exports a train/val/test split of the accepted labels, trains an Ultralytics YOLO model (segmentation, detection, oriented boxes or pose / keypoints) in a separate process with a live log, and hands the trained model to the YOLO panel for the next round of auto-labelling
 
 ### Vertex Editing (All Annotation Types)
 - **Polygons** — Drag vertices to reshape, double-click edge to add vertex, right-click vertex to remove (min 3 vertices enforced)
@@ -105,10 +120,15 @@ A professional desktop image annotation tool built with PySide6, featuring manua
 | YOLO Detection | ✓ | ✓ |
 | YOLO Segmentation | ✓ | ✓ |
 | YOLO OBB | ✓ | ✓ |
-| COCO JSON | ✓ | ✓ |
+| YOLO Pose (keypoints) | ✓ | ✓ |
+| COCO JSON (incl. keypoints) | ✓ (boxes, polygons) | ✓ |
 | SAM 2 (RLE masks) | ✓ | ✓ |
+| CVAT XML 1.1 (boxes, polygons, skeletons) | | ✓ |
+| Datumaro (boxes, polygons, points) | | ✓ |
+| Keypoints JSON / CSV | | ✓ |
 
 Exports contain accepted labels only; unreviewed proposals are left out.
+Keypoint coordinates are image pixels with the origin at the image's top-left corner (YOLO: divided by the image size). Missing keypoints are written as `0, 0` with visibility `0` (CVAT: `outside="1"`; JSON: `null`). COCO and Datumaro skeletons use 1-based keypoint numbers, as COCO does.
 
 #### Import Intelligence
 - **Label auto-discovery** — Automatically searches for matching label files in the same directory, `../labels/`, `./labels/`, or a custom path
@@ -123,7 +143,8 @@ Exports contain accepted labels only; unreviewed proposals are left out.
 - **Change color** — Right-click → Change Color; updates all annotations using that class
 - **Class reassignment** — Click a class while an annotation is selected to reassign its label
 - **Class-wise counts** — Summary of annotation counts per class displayed in the Annotations panel
-- **Orphaned class cleanup** — Classes with no remaining annotations are automatically removed after deletions
+- **Orphaned class cleanup** — Classes with no remaining annotations are automatically removed after deletions (classes with a keypoint schema are kept)
+- **Keypoint schema** — Right-click → Keypoint Schema; the list shows how many keypoints a class has
 - **Delete class** — Removes the class and optionally all annotations using it (with confirmation)
 - Default "spot" class with a 15-color palette for auto-assignment
 
@@ -134,7 +155,7 @@ Exports contain accepted labels only; unreviewed proposals are left out.
 - Annotation visibility (👁) and lock (🔒) toggles per annotation
 - **Show All / Hide All** buttons for bulk visibility control
 - Undo/redo support for all operations (create, delete, vertex edits, brush strokes, conversions, object IDs, accept/reject proposals, bulk actions)
-- **Rearrangeable dock panels** — Images, Classes, Annotations, Properties, YOLO, and SAM3 panels; movable, floatable, closable, and nestable
+- **Rearrangeable dock panels** — Images, Classes, Annotations, Properties, Keypoints, YOLO, and SAM3 panels; movable, floatable, closable, and nestable
 - Tabbed dock panels with Annotations active by default
 - **Properties panel** — View/edit type, class, source, confidence, area, vertex count, and notes for selected annotations
 - **Annotation notes** — Free-text notes field per annotation
@@ -281,6 +302,15 @@ Run `python main.py plot --help` for all options.
 3. On each image fix what's wrong (Brush, vertex edits, delete), then press **Y** to accept the rest and go on, or **N** to reject them; **M** toggles "reviewed" without changing proposals
 4. **Review → Check Labels** before exporting; **Data → Train YOLO** to train on the reviewed labels and use the new model for the next batch
 
+### Keypoint Annotation and Pose Training
+
+1. Select the class (e.g. *fish*) and press **Ctrl+K**: add the keypoints in the order you want to place them and set left/right mirror partners (or load the COCO Person preset)
+2. Press **K** (Keypoints tool) and click the keypoints of one object in order — Shift+click for occluded ones, **X** to skip one that can't be seen. Optionally drag a box first; otherwise the box follows the points
+3. **Enter** finishes the object; the next click starts the next one. Ctrl+click an existing instance to add to it
+4. With that object selected, press **Ctrl+K** again: its keypoints are plotted on it — click pairs of keypoints to draw the skeleton, and drag any keypoint it's missing into place. Click OK: this layout is now the class's template
+5. For every other object: **drag a box around it** with the Keypoints tool — the skeleton appears in the box (drag right-to-left for objects facing the other way) — then drag the points that are off; right-click a hidden one to mark it occluded
+6. **File → Export → YOLO Pose** (or **Data → Train YOLO → Pose / keypoints**) — the check lists anything to fix first
+
 ### Measuring in Millimetres
 
 1. **Measure → Calibrate Scale**, drag along something of known length (a ruler, a scale bar) and type its length in mm
@@ -306,6 +336,8 @@ Run `python main.py plot --help` for all options.
 | SAM3 Point/Box Tool | Shift+S |
 | BBox Tool | B |
 | OBB Tool | O |
+| Keypoints Tool | K |
+| Keypoint Schema for Class | Ctrl+K |
 | Save Work | Ctrl+S |
 | Load Work | Ctrl+O |
 | Save Work As | Ctrl+Shift+S |
@@ -355,6 +387,23 @@ Run `python main.py plot --help` for all options.
 | Accept mask | Enter |
 | Cancel | Escape |
 | Auto-accept | Switch to another tool or change image |
+
+### Keypoints Tool (K)
+
+| Action | How to |
+|--------|--------|
+| Place the next keypoint (visible) | Click |
+| Place it as occluded | Shift+click |
+| Skip a keypoint (not labeled) | X |
+| Choose which keypoint to place | [ and ], or double-click it in the Keypoints panel |
+| Remove the last keypoint placed | Backspace (Ctrl+Z undoes any step) |
+| Drop the skeleton template into a box | Drag a box (right-to-left = mirrored) |
+| Mirror an instance | Mirror button in the Keypoints panel |
+| Finish the instance | Enter or Escape |
+| Continue an existing instance | Select it, or Ctrl+click it |
+| Move a keypoint | Drag it (instance selected, any tool) |
+| Visibility / delete / move a keypoint | Right-click it, or use the Keypoints panel |
+| Show every keypoint's name | Keypoints → Show All Keypoint Names |
 
 ### Brush (E)
 
@@ -433,12 +482,13 @@ image-annotator/
     ├── cli.py              # Batch mode
     ├── main_window.py      # Main window (menus, toolbar, signals, state)
     ├── main_window_features.py # Review, measurement, automation and workflow features
+    ├── main_window_keypoints.py # Keypoint annotation, schemas, keypoint exports
     ├── training/           # YOLO training runner (separate process)
     ├── canvas/             # Canvas components
     │   ├── canvas_view.py  # Zoom/pan view with tool event forwarding
     │   ├── canvas_scene.py # Scene management, annotation rendering
-    │   └── items/          # Visual items (polygon, bbox, OBB, vertex handles)
-    ├── tools/              # Annotation tools (select, pan, polygon, smart, bbox, obb)
+    │   └── items/          # Visual items (polygon, bbox, OBB, keypoints, vertex handles)
+    ├── tools/              # Annotation tools (select, pan, polygon, smart, bbox, obb, keypoints, brush)
     ├── models/             # Data models (Project, ImageEntry, Annotation types, ClassDefinition)
     ├── widgets/            # UI panels
     │   ├── class_panel.py          # Class list with search, colors, hotkeys
@@ -447,11 +497,13 @@ image-annotator/
     │   ├── yolo_panel.py           # YOLO prediction controls
     │   ├── sam3_panel.py           # SAM3 text prompt dock panel
     │   ├── sam3_text_dialog.py     # SAM3 standalone dialog
+    │   ├── keypoint_widgets.py     # Keypoint schema editor, Keypoints panel, keypoint export check
     │   ├── sam_settings_dialog.py  # SAM2 configuration
     │   └── data_generator_dialog.py # Data generation UI
     ├── io/                 # Import/Export (YOLO, COCO, SAM2) and analysis
     │   ├── project_io.py   # Save/load with atomic writes and crash recovery
     │   ├── exporters.py    # Format-specific importers and exporters
+    │   ├── keypoint_io.py  # YOLO Pose, CVAT, Datumaro, keypoint JSON/CSV, export checks
     │   ├── label_plotter.py # Drawing labels on images
     │   ├── measure.py      # Per-object measurements
     │   ├── shape_ops.py    # Shape conversion, copying, IoU
