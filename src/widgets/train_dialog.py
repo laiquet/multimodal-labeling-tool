@@ -3,17 +3,19 @@ Train YOLO dialog: export the project as a train/val/test dataset, train an
 Ultralytics YOLO model in a separate process, and hand the result back for
 auto-labelling.
 """
+import csv
 import re
 import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import QProcess, QProcessEnvironment, Qt
+from PySide6.QtCore import QProcess, QProcessEnvironment, Qt, QTimer
 from PySide6.QtGui import QTextCursor, QFont
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QComboBox, QLineEdit, QPushButton,
     QSpinBox, QPlainTextEdit, QLabel, QFileDialog, QMessageBox, QProgressDialog, QApplication,
+    QTabWidget, QWidget, QProgressBar,
 )
 
 from ..io.dataset_split import SplitSettings, export_split, ExportCancelled, exportable_images
@@ -33,7 +35,7 @@ class TrainDialog(QDialog):
         """use_weights(path): called when the user picks the trained model for auto-labelling."""
         super().__init__(parent)
         self.setWindowTitle("Train YOLO")
-        self.resize(820, 680)
+        self.resize(1000, 820)
         self._project = project
         self._use_weights = use_weights
         self._process = None
@@ -90,11 +92,37 @@ class TrainDialog(QDialog):
         form.addRow("Output folder:", out_row)
         layout.addLayout(form)
 
+        self._progress = QProgressBar()
+        self._progress.setFormat("Not started")
+        self._progress.setValue(0)
+        layout.addWidget(self._progress)
+
+        from .studio.common import Chart, Table
+        self._tabs = QTabWidget()
         self._log = QPlainTextEdit()
         self._log.setReadOnly(True)
         self._log.setMaximumBlockCount(5000)
         self._log.setFont(QFont("Consolas", 9))
-        layout.addWidget(self._log, 1)
+        self._tabs.addTab(self._log, "Log")
+        charts = QWidget()
+        grid = QVBoxLayout(charts)
+        grid.setContentsMargins(0, 0, 0, 0)
+        self._charts = {}
+        for row in (("train_loss", "val_loss"), ("metrics", "lr")):
+            line = QHBoxLayout()
+            for key in row:
+                self._charts[key] = Chart()
+                self._charts[key].message("Waiting for the first epoch...")
+                line.addWidget(self._charts[key])
+            grid.addLayout(line)
+        self._tabs.addTab(charts, "Charts")
+        self._epoch_table = Table([("Epoch", "epoch")])
+        self._tabs.addTab(self._epoch_table, "Epochs")
+        layout.addWidget(self._tabs, 1)
+        self._save_dir = ""
+        self._rows_shown = -1
+        self._results_timer = QTimer(self)
+        self._results_timer.timeout.connect(self._refresh_results)
 
         buttons = QHBoxLayout()
         self._use_btn = QPushButton("Use Model for Auto-Labelling")
@@ -180,6 +208,14 @@ class TrainDialog(QDialog):
                 "--batch", str(self._batch.value()), "--device", self._device.currentText(),
                 "--project", str(out), "--name", run_name]
         self._best_weights = ""
+        self._save_dir = str(out / run_name)  # replaced by the runner's SAVE_DIR line
+        self._rows_shown = -1
+        self._total_epochs = self._epochs.value()
+        self._progress.setValue(0)
+        self._progress.setFormat("Starting...")
+        for chart in self._charts.values():
+            chart.message("Waiting for the first epoch...")
+        self._epoch_table.set_rows([])
         self._process = QProcess(self)
         self._process.setWorkingDirectory(str(APP_ROOT))
         env = QProcessEnvironment.systemEnvironment()
@@ -191,6 +227,7 @@ class TrainDialog(QDialog):
         self._append(f"> {sys.executable} {' '.join(args)}\n")
         self._process.start(sys.executable, args)
         self._set_running(True)
+        self._results_timer.start(2000)
 
     def _read_output(self):
         text = bytes(self._process.readAllStandardOutput()).decode("utf-8", errors="replace")
@@ -201,14 +238,73 @@ class TrainDialog(QDialog):
         match = re.search(r"BEST_WEIGHTS: (.+)", text)
         if match:
             self._best_weights = match.group(1).strip()
+        match = re.search(r"SAVE_DIR: (.+)", text)
+        if match:
+            self._save_dir = match.group(1).strip()
 
     def _finished(self, exit_code: int, _status):
         self._set_running(False)
+        self._results_timer.stop()
+        self._refresh_results()
         if self._best_weights and Path(self._best_weights).exists():
             self._append(f"\nTraining finished. Model: {self._best_weights}\n")
             self._use_btn.setEnabled(True)
         else:
             self._append(f"\nTraining stopped (exit code {exit_code}).\n")
+
+    # -- live results (Ultralytics writes one results.csv row per finished epoch) --------------
+    @staticmethod
+    def read_results(path: Path):
+        """Rows of results.csv as dicts of floats, keys stripped (Ultralytics pads the header)."""
+        if not path.exists():
+            return []
+        rows = []
+        try:
+            with open(path, newline="", encoding="utf-8") as f:
+                for raw in csv.DictReader(f):
+                    row = {}
+                    for k, v in raw.items():
+                        if k is None:
+                            continue
+                        try:
+                            row[k.strip()] = float(v)
+                        except (TypeError, ValueError):
+                            pass
+                    if "epoch" in row:
+                        rows.append(row)
+        except OSError:  # being rewritten right now; try again on the next tick
+            return []
+        return rows
+
+    def _refresh_results(self):
+        rows = self.read_results(Path(self._save_dir) / "results.csv")
+        if len(rows) == self._rows_shown:
+            return
+        self._rows_shown = len(rows)
+        if not rows:
+            return
+        # Ultralytics counts epochs from 1 in results.csv
+        done = int(rows[-1]["epoch"])
+        total = max(self._total_epochs, done)
+        self._progress.setValue(int(100 * done / total))
+        self._progress.setFormat(f"Epoch {done}/{total}")
+        keys = list(rows[0])
+        xs = [r["epoch"] for r in rows]
+
+        def series(prefix):
+            return {k.split("/", 1)[1]: (xs, [r.get(k) for r in rows]) for k in keys if k.startswith(prefix)}
+
+        self._charts["train_loss"].lines(series("train/"), "Training losses")
+        self._charts["val_loss"].lines(series("val/"), "Validation losses")
+        self._charts["metrics"].lines(series("metrics/"), "Validation metrics")
+        self._charts["lr"].lines(series("lr/"), "Learning rate")
+        cols = [("Epoch", lambda r: int(r["epoch"]))] + [
+            (k.replace("metrics/", "").replace("train/", "train ").replace("val/", "val "), k)
+            for k in keys if k not in ("epoch",)]
+        self._epoch_table.columns = cols
+        self._epoch_table.setColumnCount(len(cols))
+        self._epoch_table.setHorizontalHeaderLabels([c[0] for c in cols])
+        self._epoch_table.set_rows(rows)
 
     def _set_running(self, running: bool):
         self._start_btn.setEnabled(not running)

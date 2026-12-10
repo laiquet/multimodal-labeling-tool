@@ -5,6 +5,8 @@ Image Annotator - Desktop image annotation tool with SAM integration.
 Usage:
     python main.py                      Open the app
     python main.py plot|check|stats ... Batch mode without a window (see --help)
+    python main.py studio               Training Studio on its own
+    python main.py studio-jobs ...      Training Studio job queue without a window
 """
 import sys
 from pathlib import Path

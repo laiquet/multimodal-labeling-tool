@@ -460,6 +460,35 @@ Run `python main.py plot --help` for all options.
 - scikit-image (GLCM texture features, pixel areas)
 - matplotlib (dataset statistics charts)
 
+## Training Studio
+
+**Data → Training Studio...** opens a separate window for the full training loop on your annotations:
+
+- **Datasets:** immutable versions, validation, splits and analytics.
+- **Training:**
+  - Models: YOLO26 detection/segmentation, SAM 2.1 fine-tuning and RT-DETR.
+  - Tools: an augmentation editor using Albumentations.
+  - Jobs: background jobs that can be stopped and resumed.
+- **Experiments:** monitoring and comparison, plus Optuna hyperparameter search.
+- **Models and evaluation:** a model registry, evaluation with an error viewer, and an inference playground.
+- **Active learning and export:** predictions come back as *unreviewed proposals*, never as ground truth; export to ONNX and other formats.
+
+From the command line:
+
+```bash
+python main.py studio                      # open the Studio window on its own
+python main.py studio-jobs list            # list background jobs
+python main.py studio-jobs run             # run the job queue in this terminal until it is empty
+python main.py studio-jobs cancel <job_id> # graceful stop (--force to kill)
+python main.py studio-jobs resume <experiment_id>
+```
+
+The workspace defaults to `~/ImageAnnotatorStudio`. Change it in Studio → Settings or with `ANNOTATOR_STUDIO_HOME`.
+
+Documentation: [user guide](docs/training_studio/USER_GUIDE.md) · [architecture](docs/training_studio/ARCHITECTURE.md) ·
+[adding a model adapter](docs/training_studio/ADDING_ADAPTERS.md) · [measured test results](docs/training_studio/TEST_RESULTS.md) ·
+[checklist](docs/training_studio/CHECKLIST.md) · [example configs](docs/training_studio/examples/)
+
 ## Tests
 
 ```bash

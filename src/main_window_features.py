@@ -89,6 +89,7 @@ class FeaturesMixin:
         self._add_action(d, "Dataset Statistics...", self._show_stats)
         self._add_action(d, "Batch Auto-Label...", self._show_batch_label)
         self._add_action(d, "Train YOLO...", self._show_train)
+        self._add_action(d, "Training Studio...", self._show_training_studio)
 
         # Measure
         m = self.menuBar().addMenu("&Measure")
@@ -449,7 +450,8 @@ class FeaturesMixin:
         self._finish_review(False)
 
     def _show_label_checks(self):
-        if not self._project:
+        if not self._project or not self._project.images:
+            QMessageBox.information(self, "Check Labels", "Open a project or image folder first.")
             return
         from .widgets.label_check_dialog import LabelCheckDialog
         dialog = LabelCheckDialog(self._project, self)
@@ -470,7 +472,8 @@ class FeaturesMixin:
         dialog.show()
 
     def _show_stats(self):
-        if not self._project:
+        if not self._project or not self._project.images:
+            QMessageBox.information(self, "Dataset Statistics", "Open a project or image folder first.")
             return
         from .widgets.stats_dialog import StatsDialog
         StatsDialog(self._project, self).exec()
@@ -629,11 +632,69 @@ class FeaturesMixin:
         return None
 
     def _show_train(self):
-        if not self._project:
+        if not self._project or not self._project.images:
+            QMessageBox.information(self, "Train YOLO", "Open a project or image folder first.")
             return
         from .widgets.train_dialog import TrainDialog
         dialog = TrainDialog(self._project, self._yolo_panel.set_weights_path, self)
         dialog.exec()
+
+    # ------------------------------------------------------------------
+    # Training Studio (datasets, training, evaluation, registry, inference)
+    # ------------------------------------------------------------------
+
+    def _show_training_studio(self):
+        studio = getattr(self, "_studio_window", None)
+        if studio is None:
+            from .widgets.studio import StudioHost, StudioWindow
+            host = StudioHost(
+                get_project=lambda: self._project,
+                project_path=lambda: self._project_file_path,
+                go_to_image=self._studio_go_to_image,
+                add_proposals=lambda i, preds, name, class_override=None:
+                    self._add_proposals(i, preds, name, class_override),
+                set_yolo_weights=self._yolo_panel.set_weights_path,
+                set_sam_checkpoint=self._studio_set_sam_checkpoint,
+                open_project=self._studio_open_project,
+                project_changed=self._studio_project_changed,
+            )
+            from PySide6.QtCore import QSettings
+            studio = StudioWindow(host, QSettings().value("studio/workspace", "") or None)
+            self._studio_window = studio
+        studio.show()
+        studio.raise_()
+        studio.activateWindow()
+
+    def _studio_go_to_image(self, index: int):
+        if self._project and 0 <= index < len(self._project.images):
+            self._go_to_image(index)
+            self.raise_()
+            self.activateWindow()
+
+    def _studio_set_sam_checkpoint(self, path: str):
+        """Use a (fine-tuned) SAM 2 checkpoint for the Smart (SAM 2) tool; the config follows the file name."""
+        self._sam_settings.checkpoint_path = path
+        self._sam_settings.sam2_model_cfg = ""
+        self._save_sam_settings()
+        if not self._load_sam2_service():
+            QMessageBox.warning(self, "SAM", "Failed to load the SAM 2 checkpoint. Check the console for details.")
+
+    def _studio_open_project(self, path: str):
+        if self._project and not self._confirm_discard():
+            return
+        self._load_project_from_file(path)
+
+    def _studio_project_changed(self):
+        """Classes were renamed/merged/deleted from the Studio."""
+        if not self._project:
+            return
+        for img in self._project.images:
+            img.dirty = True
+        self._class_panel.set_classes(self._project.classes)
+        self._properties_panel.set_classes(self._project.classes)
+        if self._project.current_image:
+            self._load_current_image()
+        self._update_save_state(clean=False)
 
     # ------------------------------------------------------------------
     # Scale

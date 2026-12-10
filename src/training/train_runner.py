@@ -4,7 +4,8 @@ Run Ultralytics YOLO training in its own process (started by the Train dialog).
     python -m src.training.train_runner --data <data.yaml> --model yolo11n-seg.pt
         --epochs 100 --imgsz 640 --batch 16 --device 0 --project <dir> --name <run>
 
-Prints the trained weights as a final "BEST_WEIGHTS: <path>" line.
+Prints "SAVE_DIR: <run folder>" when training starts and the trained weights as a
+final "BEST_WEIGHTS: <path>" line.
 """
 import argparse
 import sys
@@ -27,6 +28,9 @@ def main(argv=None) -> int:
     from ultralytics import YOLO
 
     model = YOLO(args.model)
+    # Tell the dialog where the run lives so it can follow results.csv (per-epoch losses / metrics)
+    model.add_callback("on_pretrain_routine_end",
+                       lambda trainer: print(f"SAVE_DIR: {trainer.save_dir}", flush=True))
     results = model.train(
         data=args.data, epochs=args.epochs, imgsz=args.imgsz, batch=args.batch,
         device=args.device, patience=args.patience, project=args.project, name=args.name,

@@ -4,6 +4,8 @@ Command-line batch mode (no window):
     python main.py plot   --images DIR [--labels DIR] [--classes FILE] [--out DIR] [--csv FILE] ...
     python main.py check  PROJECT.json
     python main.py stats  PROJECT.json
+    python main.py studio [--workspace DIR]                 Training Studio window on its own
+    python main.py studio-jobs list|run|cancel|resume ...   Training Studio job queue without a window
 
 Run `python main.py <command> --help` for all options.
 """
@@ -11,7 +13,7 @@ import argparse
 import sys
 from pathlib import Path
 
-COMMANDS = ("plot", "check", "stats")
+COMMANDS = ("plot", "check", "stats", "studio", "studio-jobs")
 
 
 def _load_entries(images_dir: str, labels_dir, classes_file):
@@ -156,7 +158,69 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("stats", help="Dataset statistics of a project")
     s.add_argument("project", help="Project .json")
     s.set_defaults(func=cmd_stats)
+
+    st = sub.add_parser("studio", help="Open the Training Studio window on its own")
+    st.add_argument("--workspace", help="Workspace folder (default: ANNOTATOR_STUDIO_HOME or ~/ImageAnnotatorStudio)")
+    st.set_defaults(func=cmd_studio)
+
+    sj = sub.add_parser("studio-jobs", help="Training Studio job queue without a window")
+    sj.add_argument("action", choices=("list", "run", "cancel", "resume"),
+                    help="list jobs | run the queue until it is empty | cancel JOB | resume EXPERIMENT")
+    sj.add_argument("target", nargs="?", help="job id (cancel) or experiment id (resume)")
+    sj.add_argument("--workspace", help="Workspace folder")
+    sj.add_argument("--force", action="store_true", help="cancel: kill the worker instead of a graceful stop")
+    sj.add_argument("--device", help="resume: device to use (default: the previous one)")
+    sj.set_defaults(func=cmd_studio_jobs)
     return parser
+
+
+def _workspace(path):
+    from .studio import Workspace, default_workspace_dir
+    return Workspace(path or default_workspace_dir())
+
+
+def cmd_studio(args) -> int:
+    from .app import setup_application
+    from .widgets.studio import StudioWindow
+    app = setup_application()
+    win = StudioWindow(workspace_dir=str(_workspace(args.workspace).root))
+    win.show()
+    return app.exec()
+
+
+def cmd_studio_jobs(args) -> int:
+    import time
+    from .studio.jobs.manager import JobManager, ACTIVE
+    mgr = JobManager(_workspace(args.workspace))
+    if args.action == "list":
+        mgr.reconcile()
+        for j in mgr.list(limit=50):
+            print(f"{j['id']}  {j['kind']:<9} {j['status']:<11} {j['device']:<5} "
+                  f"{100 * (j.get('progress') or 0):5.1f}%  {j.get('message') or ''}")
+        return 0
+    if args.action == "cancel":
+        if not args.target:
+            print("cancel needs a job id", file=sys.stderr)
+            return 2
+        print(mgr.cancel(args.target, force=args.force))
+        return 0
+    if args.action == "resume":
+        if not args.target:
+            print("resume needs an experiment id", file=sys.stderr)
+            return 2
+        job = mgr.resume(args.target, device=args.device)
+        print(f"queued {job['id']}")
+    # run: start queued jobs as capacity allows until nothing is queued or running
+    while True:
+        mgr.tick()
+        active = mgr.list(list(ACTIVE))
+        if not active:
+            break
+        line = " | ".join(f"{j['kind']} {j['id'][-6:]} {j['status']} {100 * (j.get('progress') or 0):.0f}% "
+                          f"{j.get('message') or ''}" for j in active)
+        print(line[:200], flush=True)
+        time.sleep(5)
+    return 0
 
 
 def main(argv=None) -> int:
