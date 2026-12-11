@@ -9,10 +9,10 @@ Keypoint widgets:
 from typing import Dict, List, Optional, Tuple
 
 from PySide6.QtCore import Qt, Signal, QTimer
-from PySide6.QtGui import QColor, QIcon, QPixmap, QFont, QBrush, QPen, QPainter, QPainterPath, QPainterPathStroker
+from PySide6.QtGui import QColor, QIcon, QPixmap, QBrush, QPen, QPainter, QPainterPath, QPainterPathStroker
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QGroupBox, QHBoxLayout,
-    QHeaderView, QLabel, QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton, QRadioButton,
+    QHeaderView, QLabel, QListWidget, QMenu, QMessageBox, QPushButton, QRadioButton,
     QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
     QGraphicsView, QGraphicsScene, QGraphicsItem, QGraphicsEllipseItem, QGraphicsLineItem,
     QGraphicsRectItem, QGraphicsSimpleTextItem,
@@ -581,7 +581,8 @@ class SkeletonCanvas(QGraphicsView):
         if not example:
             return
         path, ann = example
-        image = QPixmap(path)
+        from ..canvas.canvas_scene import load_oriented_pixmap
+        image = load_oriented_pixmap(path)
         if image.isNull():
             return
         xs = [ann.x, ann.x + ann.width] + [k.x for k in ann.keypoints if k.labeled]

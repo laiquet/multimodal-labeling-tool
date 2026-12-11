@@ -12,8 +12,9 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+from src.io.image_io import imread as _imread  # unicode-safe, EXIF orientation applied
 
-from .manifest import DatasetManifest, ImageRecord, KIND_BBOX, KIND_POLYGON, KIND_OBB, KIND_KEYPOINTS
+from .manifest import DatasetManifest, ImageRecord, KIND_POLYGON, KIND_OBB, KIND_KEYPOINTS
 
 ERROR = "error"
 WARNING = "warning"
@@ -55,7 +56,7 @@ class ValidationReport:
 def dhash(path: str, size: int = 8) -> Optional[int]:
     """64-bit difference hash; robust to re-encoding and resizing."""
     import cv2
-    img = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    img = _imread(str(path), cv2.IMREAD_GRAYSCALE)
     if img is None:
         return None
     small = cv2.resize(img, (size + 1, size), interpolation=cv2.INTER_AREA)

@@ -68,9 +68,44 @@ def dark_palette():
     return palette
 
 
+def setup_logging():
+    """
+    Log to the console and to a rotating file in the app's data folder
+    (Windows: %APPDATA%/ImageAnnotator/Image Annotator/logs/annotator.log).
+    Set ANNOTATOR_LOG_LEVEL=DEBUG for detailed tool/import messages.
+    """
+    import logging
+    import os
+    from logging.handlers import RotatingFileHandler
+    from pathlib import Path
+    from PySide6.QtCore import QStandardPaths
+
+    level = getattr(logging, os.environ.get("ANNOTATOR_LOG_LEVEL", "INFO").upper(), logging.INFO)
+    fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s", "%H:%M:%S")
+    root = logging.getLogger()
+    root.setLevel(level)
+    console = logging.StreamHandler()
+    console.setFormatter(fmt)
+    root.addHandler(console)
+    try:
+        log_dir = Path(QStandardPaths.writableLocation(QStandardPaths.AppDataLocation)) / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        file_handler = RotatingFileHandler(log_dir / "annotator.log", maxBytes=2_000_000,
+                                           backupCount=3, encoding="utf-8")
+        file_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s"))
+        root.addHandler(file_handler)
+    except OSError:
+        pass
+
+    def log_uncaught(exc_type, exc, tb):
+        logging.getLogger("uncaught").critical("Unhandled exception", exc_info=(exc_type, exc, tb))
+    sys.excepthook = log_uncaught
+
+
 def main():
     """Main entry point."""
     app = setup_application()
+    setup_logging()  # After the app exists: the log folder comes from its name
     
     from .main_window import MainWindow
     window = MainWindow()

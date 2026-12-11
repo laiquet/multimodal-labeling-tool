@@ -2,7 +2,7 @@
 Vertex handle for polygon editing.
 """
 from PySide6.QtWidgets import QGraphicsEllipseItem, QGraphicsItem
-from PySide6.QtCore import Qt, QPointF, QRectF
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QPen, QBrush, QColor
 
 

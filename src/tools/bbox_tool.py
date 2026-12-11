@@ -115,12 +115,18 @@ class BBoxTool(BaseTool):
         
         x1, y1 = self._start_pos.x(), self._start_pos.y()
         x2, y2 = end_pos.x(), end_pos.y()
-        
+
+        # Keep the box inside the image (dragging past the edge is easy)
+        img_w, img_h = self._scene.image_size
+        if img_w > 0 and img_h > 0:
+            x1, x2 = (min(max(v, 0.0), float(img_w)) for v in (x1, x2))
+            y1, y2 = (min(max(v, 0.0), float(img_h)) for v in (y1, y2))
+
         x = min(x1, x2)
         y = min(y1, y2)
         w = abs(x2 - x1)
         h = abs(y2 - y1)
-        
+
         # Remove preview
         self._scene.removeItem(self._preview)
         self._preview = None

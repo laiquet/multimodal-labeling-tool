@@ -2,10 +2,11 @@
 SAM3 Text Prompt Segmentation Service using Ultralytics.
 """
 import numpy as np
+import logging
+log = logging.getLogger(__name__)
 from pathlib import Path
 from typing import List, Tuple, Optional
 from dataclasses import dataclass
-import cv2
 
 # Try to import ultralytics SAM3
 SAM3_AVAILABLE = False
@@ -13,9 +14,9 @@ try:
     from ultralytics.models.sam import SAM3SemanticPredictor
     SAM3_AVAILABLE = True
 except ImportError as e:
-    print(f"SAM3 import failed: {e}")
+    log.warning(f"SAM3 import failed: {e}")
 except Exception as e:
-    print(f"SAM3 import error: {e}")
+    log.warning(f"SAM3 import error: {e}")
 
 
 @dataclass
@@ -54,17 +55,17 @@ class Sam3TextService:
     def load_model(self) -> bool:
         """Load SAM3 model from checkpoint."""
         if not SAM3_AVAILABLE:
-            print("SAM3 not available. Install ultralytics with SAM3 support.")
+            log.warning("SAM3 not available. Install ultralytics with SAM3 support.")
             return False
         
         if not self.settings.checkpoint_path:
-            print("No SAM3 checkpoint path configured.")
+            log.warning("No SAM3 checkpoint path configured.")
             return False
         
         try:
             checkpoint_path = Path(self.settings.checkpoint_path)
             if not checkpoint_path.exists():
-                print(f"SAM3 checkpoint not found: {checkpoint_path}")
+                log.warning(f"SAM3 checkpoint not found: {checkpoint_path}")
                 return False
             
             # Determine device
@@ -72,14 +73,14 @@ class Sam3TextService:
             try:
                 import torch
                 if device == "cuda" and not torch.cuda.is_available():
-                    print("CUDA not available, falling back to CPU")
+                    log.warning("CUDA not available, falling back to CPU")
                     device = "cpu"
                     self.settings.device = device
             except ImportError:
                 device = "cpu"
                 self.settings.device = device
             
-            print(f"Loading SAM3 model on {device}...")
+            log.info(f"Loading SAM3 model on {device}...")
             
             # Initialize SAM3SemanticPredictor with overrides
             overrides = dict(
@@ -91,15 +92,15 @@ class Sam3TextService:
                 save=False,
                 verbose=False,
             )
-            print(f'SAM3 Condidence:{self.settings.confidence}')
+            log.debug(f'SAM3 Condidence:{self.settings.confidence}')
             
             self._predictor = SAM3SemanticPredictor(overrides=overrides)
-            print(f"SAM3 model loaded successfully on {device}")
+            log.info(f"SAM3 model loaded successfully on {device}")
             return True
             
         except Exception as e:
             import traceback
-            print(f"Failed to load SAM3 model: {e}")
+            log.warning(f"Failed to load SAM3 model: {e}")
             traceback.print_exc()
             return False
     
@@ -110,7 +111,7 @@ class Sam3TextService:
         try:
             import torch
             torch.cuda.empty_cache()
-        except:
+        except Exception:
             pass
     
     def set_image(self, image_path: str) -> bool:
@@ -120,7 +121,7 @@ class Sam3TextService:
         
         try:
             if not Path(image_path).exists():
-                print(f"Image not found: {image_path}")
+                log.warning(f"Image not found: {image_path}")
                 return False
             
             self._predictor.set_image(image_path)
@@ -128,7 +129,7 @@ class Sam3TextService:
             return True
             
         except Exception as e:
-            print(f"Failed to set image: {e}")
+            log.warning(f"Failed to set image: {e}")
             return False
     
     def predict_text(self, text_prompts: List[str]) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[List[str]]]:
@@ -153,7 +154,7 @@ class Sam3TextService:
             return None, None, None, None
 
         if not self._current_image_path:
-            print("No image set. Call set_image() first.")
+            log.warning("No image set. Call set_image() first.")
             return None, None, None, None
 
         if not text_prompts:
@@ -206,7 +207,7 @@ class Sam3TextService:
 
         except Exception as e:
             import traceback
-            print(f"SAM3 text prediction failed: {e}")
+            log.warning(f"SAM3 text prediction failed: {e}")
             traceback.print_exc()
             return None, None, None, None
     
@@ -235,6 +236,6 @@ class Sam3TextService:
             if device == "cuda" and torch.cuda.is_available():
                 name = torch.cuda.get_device_name(0)
                 return f"GPU: {name}"
-        except:
+        except Exception:
             pass
         return "CPU"

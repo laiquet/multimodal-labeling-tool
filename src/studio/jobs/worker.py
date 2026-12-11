@@ -10,7 +10,6 @@ and resource samples in the database, and records the final status. Output
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import os
 import sys

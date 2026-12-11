@@ -10,9 +10,12 @@ Prediction dict keys:
     keypoints: [(x, y, v), ...]  (keypoints; keypoint_names: model's names or None)
     class_id, class_name, confidence, mask_area (or None)
 """
+import logging
 from typing import Callable, List, Optional, Tuple
 
 from PySide6.QtCore import QThread, Signal
+
+log = logging.getLogger(__name__)
 
 
 class BatchPredictWorker(QThread):
@@ -52,8 +55,7 @@ class BatchPredictWorker(QThread):
                     break
             self.progress.emit(total, total, "")
         except Exception as e:  # Never let an exception kill the thread silently
-            import traceback
-            traceback.print_exc()
+            log.exception("Batch prediction failed")
             self.failed.emit(str(e))
 
 
@@ -126,9 +128,10 @@ def propagate_predictor(sam_service, start_box: Tuple[float, float, float, float
         x, y, w, h = state["box"]
         grow_w, grow_h = w * margin, h * margin
         box = (x - grow_w, y - grow_h, w + 2 * grow_w, h + 2 * grow_h)
-        if not sam_service.set_image(path):
-            return []
-        results = sam_service.predict([], [], box)
+        with sam_service.request_lock:  # Interactive SAM requests share the model
+            if not sam_service.set_image(path):
+                return []
+            results = sam_service.predict([], [], box)
         if not results:
             return []
         mask, score = results[0]

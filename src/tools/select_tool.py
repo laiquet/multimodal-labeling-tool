@@ -50,7 +50,7 @@ class SelectTool(BaseTool):
                 self._scene.select_annotation(ann_id)
                 self.selection_changed.emit(ann_id)
                 self.status_message.emit(
-                    f"Selected: Drag handles to edit, Dbl-click=add vertex"
+                    "Selected: Drag handles to edit, Dbl-click=add vertex"
                 )
             else:
                 # Deselect

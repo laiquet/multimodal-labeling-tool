@@ -70,7 +70,7 @@ class AugOp:
         import albumentations as A
         cls = getattr(A, self.id)
         names = {t.name for t in getattr(cls, "_targets", ())} if isinstance(getattr(cls, "_targets", None), tuple) \
-            else {getattr(cls, "_targets").name}
+            else {cls._targets.name}
         out = set()
         if "BBOXES" in names:
             out.add(LBL_BOX)

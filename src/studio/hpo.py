@@ -249,13 +249,14 @@ def run_hpo_job(ctx) -> Dict[str, Any]:
                          inline=True)
         epoch_values: List[float] = []
 
-        def hook(epoch: int, metrics: Dict[str, float], _trial=trial):
+        def hook(epoch: int, metrics: Dict[str, float], _trial=trial, _values=epoch_values, _i=i,
+                 _params=params):
             v = _epoch_value(metrics, objective)
             if v is None:
                 return ctx.should_stop()
-            epoch_values.append(v)
+            _values.append(v)
             _trial.report(v, step=epoch)
-            ctx.progress((i + len(epoch_values) / max(1, params.get("epochs", 1))) / max(1, remaining),
+            ctx.progress((_i + len(_values) / max(1, _params.get("epochs", 1))) / max(1, remaining),
                          message=f"trial {_trial.number}: epoch {epoch} {objective}={v:.4f}")
             return _trial.should_prune() or ctx.should_stop()
 

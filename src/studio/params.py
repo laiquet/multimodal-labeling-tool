@@ -12,7 +12,7 @@ from __future__ import annotations
 import copy
 import json
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 INT, FLOAT, BOOL, CHOICE, STR, INT_LIST = "int", "float", "bool", "choice", "str", "int_list"
 

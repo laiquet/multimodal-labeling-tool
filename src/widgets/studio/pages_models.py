@@ -1,15 +1,14 @@
 """Model registry and evaluation pages."""
 from __future__ import annotations
 
-import json
-from pathlib import Path
-from typing import Any, Dict, List, Optional
+from src.io.image_io import imread as _imread  # unicode-safe, EXIF orientation applied
+from typing import Any, Dict
 
 import numpy as np
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout, QInputDialog, QLabel,
-    QLineEdit, QMessageBox, QPushButton, QSpinBox, QSplitter, QTabWidget, QVBoxLayout, QWidget, QDoubleSpinBox,
+    QMessageBox, QPushButton, QSpinBox, QSplitter, QTabWidget, QVBoxLayout, QWidget, QDoubleSpinBox,
 )
 
 from .common import (Chart, ImageView, JobProgressDialog, Table, class_color, confirm, draw_overlays, error,
@@ -585,7 +584,7 @@ class EvaluationPage(QWidget):
         r = self.images.current_row()
         if not r or not self._ev:
             return
-        img = cv2.imread(r["path"])
+        img = _imread(r["path"])
         if img is None:
             self.view.setText("Image not found")
             return

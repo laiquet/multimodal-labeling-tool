@@ -4,12 +4,13 @@ from __future__ import annotations
 import json
 import random
 from pathlib import Path
+from src.io.image_io import imread as _imread  # unicode-safe, EXIF orientation applied
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
-    QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QSpinBox, QSplitter, QTableWidget,
+    QLineEdit, QListWidget, QListWidgetItem, QPushButton, QSpinBox, QSplitter, QTableWidget,
     QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget, QAbstractItemView,
 )
 
@@ -250,7 +251,7 @@ class AugmentationEditor(QWidget):
         def work():
             import cv2
             from src.studio.augment import preview
-            img = cv2.cvtColor(cv2.imread(im.resolve_path(ws_root)), cv2.COLOR_BGR2RGB)
+            img = cv2.cvtColor(_imread(im.resolve_path(ws_root)), cv2.COLOR_BGR2RGB)
             base = preview(img, im.instances, {"ops": []}, seed=seed, include_native=False)
             res = preview(img, im.instances, cfg, seed=seed, include_native=with_native, imgsz=imgsz)
             return base, res
@@ -664,14 +665,14 @@ class TrainPage(QWidget):
             self.checks.addItem("error: no dataset version selected. Open your project in the annotation tool, "
                                 "then Datasets > New version from current project...")
             return [("error", "dataset", "no dataset version")]
-        aug_errors = self.aug._validate()
+        self.aug._validate()  # Refreshes the augmentation status line; preflight repeats the check
         checks = run_preflight(self.win.ws, self.adapter.currentData(), self.task.currentData(),
                                self.variant.currentData(), self._pretrained(), vid, self.param_form.values(),
                                self._augment(), self.device.currentData())
         if self.start_from.currentData() in ("custom", "registry") and not self._pretrained():
             checks.insert(0, ("error", "weights", "Choose the checkpoint to start from"))
         colors = {"error": "#d0463b", "warning": "#d97d1e", "info": "#8a8a8a"}
-        for sev, code, msg in checks:
+        for sev, _code, msg in checks:
             it = QListWidgetItem(f"{sev}: {msg}")
             from PySide6.QtGui import QColor
             it.setForeground(QColor(colors.get(sev, "#8a8a8a")))

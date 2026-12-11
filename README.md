@@ -109,9 +109,14 @@ A professional desktop image annotation tool built with PySide6, featuring manua
 - **Load Work** (Ctrl+O) — Load a previously saved `.json` project file
 - **Atomic writes** — Uses temp file + rename pattern to prevent data corruption on crash
 - **Automatic backups** — Previous save is preserved as `.backup` before overwriting
-- **Autosave** — Configurable interval (default 60s) with dedicated `.autosave` file
-- **Crash recovery** — Detects autosave files on startup and offers to recover unsaved changes
+- **Autosave** — Configurable interval (default 60s); writes `<project>.json.autosave` next to the project only while there are unsaved changes. An image folder that was never saved autosaves to the app's data folder
+- **Crash recovery** — When you open a project (or folder) whose autosave is newer than the saved file, you're offered to recover it; saving or discarding removes the autosave
+- **Unsaved-changes check** — Closing or opening another project asks to save whenever anything that gets saved has changed (shapes, classes, scale...). A cancelled or failed save keeps the project open
+- **Portable projects** — Image paths are stored relative to the project file (plus the absolute path as a fallback), so a folder holding the project and its images can be moved or shared
+- **Tolerant loading** — A damaged annotation or image entry is skipped and reported instead of making the whole project unloadable
+- **EXIF orientation** — Phone photos are shown the way they are meant to be (as SAM, YOLO and the exports read them). Projects saved by earlier versions are converted on load
 - **Session persistence** — Window geometry, dock layout, and last opened project are restored between sessions
+- **Logs** — `%APPDATA%/ImageAnnotator/Image Annotator/logs/annotator.log` (set `ANNOTATOR_LOG_LEVEL=DEBUG` for details)
 
 ### Import/Export Formats
 
@@ -143,10 +148,10 @@ Keypoint coordinates are image pixels with the origin at the image's top-left co
 - **Change color** — Right-click → Change Color; updates all annotations using that class
 - **Class reassignment** — Click a class while an annotation is selected to reassign its label
 - **Class-wise counts** — Summary of annotation counts per class displayed in the Annotations panel
-- **Orphaned class cleanup** — Classes with no remaining annotations are automatically removed after deletions (classes with a keypoint schema are kept)
+- **Remove unused classes** — **Edit → Remove Unused Classes** removes classes no annotation uses (classes with a keypoint schema are kept). Classes are never removed automatically, so class ids stay stable between exports
 - **Keypoint schema** — Right-click → Keypoint Schema; the list shows how many keypoints a class has
-- **Delete class** — Removes the class and optionally all annotations using it (with confirmation)
-- Default "spot" class with a 15-color palette for auto-assignment
+- **Delete class** — Removes the class and all annotations using it (with confirmation); **Undo** brings both back
+- Default "object" class with a 15-color palette for auto-assignment
 
 ### UI Features
 - Dark theme by default; **View → Dark Mode** switches to light (remembered)
@@ -242,6 +247,9 @@ python main.py plot --images data/images --labels data/labels --out plotted --cs
 # Label problems in a project (exit code 1 if there are errors) and dataset statistics
 python main.py check project.json
 python main.py stats project.json
+
+# Forget saved settings (window layout, recent projects, SAM/YOLO paths); projects are not touched
+python main.py reset-settings
 ```
 
 Run `python main.py plot --help` for all options.
@@ -492,9 +500,8 @@ Documentation: [user guide](docs/training_studio/USER_GUIDE.md) · [architecture
 ## Tests
 
 ```bash
-pip install -r requirements-dev.txt
-python -m pytest              # fast tests (no models needed)
-python -m pytest -m models    # also the tests that load the checkpoints in weights/
+pip install -r requirements.txt   # includes pytest, pytest-qt and pycocotools
+python -m pytest                  # no models or GPU needed; runs the window offscreen
 ```
 
 ## Project Structure
@@ -502,7 +509,7 @@ python -m pytest -m models    # also the tests that load the checkpoints in weig
 ```
 image-annotator/
 ├── main.py                 # Entry point (app, or batch mode: plot / check / stats)
-├── requirements.txt        # Dependencies (requirements-dev.txt adds pytest)
+├── requirements.txt        # Dependencies (including pytest)
 ├── tests/                  # Automated tests
 ├── weights/                # Model checkpoints (not in the repository)
 │   └── sam3.pt            # SAM3 checkpoint

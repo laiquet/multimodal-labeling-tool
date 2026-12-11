@@ -1,9 +1,8 @@
 """Dashboard, Datasets and Settings pages."""
 from __future__ import annotations
 
-import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -12,7 +11,7 @@ from PySide6.QtWidgets import (
     QSpinBox, QSplitter, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from .common import (Chart, Table, confirm, error, fill_kv, fmt_duration, fmt_num, fmt_time, kv_table,
+from .common import (Chart, Table, confirm, error, fill_kv, fmt_num, fmt_time, kv_table,
                      run_async)
 
 
@@ -388,7 +387,7 @@ class DatasetsPage(QWidget):
         progress.show()
 
         def work():
-            from src.studio.dataset import manifest_from_project, assign_splits, validate_manifest, leakage_check
+            from src.studio.dataset import manifest_from_project, validate_manifest
             m = manifest_from_project(project, name=ds["name"])
             report = validate_manifest(m, self.win.ws.root, check_decode=decode)
             return m, report

@@ -12,7 +12,7 @@ from PySide6.QtCore import Qt, QPointF, QRectF
 from PySide6.QtGui import QBrush, QColor, QPainter, QPainterPath, QPen, QFont, QFontMetricsF
 from PySide6.QtWidgets import QGraphicsItem, QGraphicsPathItem, QGraphicsRectItem, QGraphicsEllipseItem
 
-from ...models.keypoints import OCCLUDED, VISIBLE, keypoint_color
+from ...models.keypoints import OCCLUDED, keypoint_color
 
 
 class KeypointLabel(QGraphicsItem):

@@ -5,7 +5,6 @@ from dataclasses import dataclass, field
 from typing import List, Dict, Optional, Union
 from pathlib import Path
 import time
-import json
 
 from .annotation import Annotation, PolygonAnnotation, BBoxAnnotation
 from .class_def import ClassDefinition, create_default_classes
@@ -81,6 +80,10 @@ class Project:
 
     # Real-world scale for measurements; 0 = not calibrated (pixels only)
     mm_per_pixel: float = 0.0
+
+    # Set by ProjectIO when loading (not saved): what was skipped or converted
+    load_warnings: List[str] = field(default_factory=list, repr=False, compare=False)
+    migrated: bool = field(default=False, repr=False, compare=False)
 
     @property
     def current_image(self) -> Optional[ImageEntry]:

@@ -4,7 +4,6 @@ Background worker for SAM inference.
 from PySide6.QtCore import QObject, Signal, QRunnable, QThreadPool, QMutex
 from typing import List, Tuple, Optional
 from dataclasses import dataclass, field
-import time
 
 
 @dataclass
@@ -34,6 +33,7 @@ class SamWorkerSignals(QObject):
     finished = Signal(object)  # SamResult
     progress = Signal(int, str)  # request_id, message
     error = Signal(int, str)  # request_id, error message
+    done = Signal(int)  # request_id; always emitted last, also when cancelled
 
 
 class SamWorker(QRunnable):
@@ -54,71 +54,77 @@ class SamWorker(QRunnable):
     def run(self):
         """Execute SAM inference."""
         request_id = self.request.request_id
-        
         try:
             self.signals.started.emit(request_id)
-            
             if self._cancelled:
                 return
-            
-            # Set image if needed
-            self.signals.progress.emit(request_id, "Loading image embedding...")
-            if not self.sam_service.set_image(self.request.image_path):
-                self.signals.error.emit(request_id, "Failed to load image")
-                return
-            
-            if self._cancelled:
-                return
-            
-            # Run prediction
-            self.signals.progress.emit(request_id, "Running SAM prediction...")
-            results = self.sam_service.predict(
-                positive_points=self.request.positive_points,
-                negative_points=self.request.negative_points,
-                box=self.request.box,
-            )
-            
-            if self._cancelled:
-                return
-            
-            if not results:
-                self.signals.finished.emit(SamResult(
-                    request_id=request_id,
-                    success=False,
-                    polygons=[],
-                    scores=[],
-                    error="No masks generated"
-                ))
-                return
-            
-            # Convert masks to polygons
-            self.signals.progress.emit(request_id, "Converting masks to polygons...")
-            all_polygons = []
-            all_scores = []
-            all_pixel_areas = []
-
-            for mask, score in results:
-                if self._cancelled:
-                    return
-
-                polygons = self.sam_service.mask_to_polygons_with_area(mask)
-                if polygons:
-                    # Take the largest polygon from each mask
-                    largest, pixels = max(polygons, key=lambda p: self._polygon_area(p[0]))
-                    all_polygons.append(largest)
-                    all_scores.append(score)
-                    all_pixel_areas.append(pixels)
-
-            self.signals.finished.emit(SamResult(
-                request_id=request_id,
-                success=True,
-                polygons=all_polygons,
-                scores=all_scores,
-                pixel_areas=all_pixel_areas,
-            ))
-            
+            # One request at a time on this model: set_image() and predict() must see the same image
+            with self.sam_service.request_lock:
+                self._run_locked(request_id)
         except Exception as e:
             self.signals.error.emit(request_id, str(e))
+        finally:
+            self.signals.done.emit(request_id)
+
+    def _run_locked(self, request_id: int):
+        if self._cancelled:
+            return
+
+        # Set image if needed
+        self.signals.progress.emit(request_id, "Loading image embedding...")
+        if not self.sam_service.set_image(self.request.image_path):
+            self.signals.error.emit(request_id, "Failed to load image")
+            return
+
+        if self._cancelled:
+            return
+
+        # Run prediction
+        self.signals.progress.emit(request_id, "Running SAM prediction...")
+        results = self.sam_service.predict(
+            positive_points=self.request.positive_points,
+            negative_points=self.request.negative_points,
+            box=self.request.box,
+        )
+
+        if self._cancelled:
+            return
+
+        if not results:
+            self.signals.finished.emit(SamResult(
+                request_id=request_id,
+                success=False,
+                polygons=[],
+                scores=[],
+                error="No masks generated"
+            ))
+            return
+
+        # Convert masks to polygons
+        self.signals.progress.emit(request_id, "Converting masks to polygons...")
+        all_polygons = []
+        all_scores = []
+        all_pixel_areas = []
+
+        for mask, score in results:
+            if self._cancelled:
+                return
+
+            polygons = self.sam_service.mask_to_polygons_with_area(mask)
+            if polygons:
+                # Take the largest polygon from each mask
+                largest, pixels = max(polygons, key=lambda p: self._polygon_area(p[0]))
+                all_polygons.append(largest)
+                all_scores.append(score)
+                all_pixel_areas.append(pixels)
+
+        self.signals.finished.emit(SamResult(
+            request_id=request_id,
+            success=True,
+            polygons=all_polygons,
+            scores=all_scores,
+            pixel_areas=all_pixel_areas,
+        ))
     
     def cancel(self):
         """Cancel the worker."""
@@ -186,6 +192,7 @@ class SamInferenceManager(QObject):
         worker.signals.finished.connect(self._on_finished, Qt.QueuedConnection)
         worker.signals.progress.connect(self._on_progress, Qt.QueuedConnection)
         worker.signals.error.connect(self._on_error, Qt.QueuedConnection)
+        worker.signals.done.connect(self._on_done, Qt.QueuedConnection)
         
         self._active_worker = worker
         self._pending_workers.append(worker)  # Keep reference to prevent GC
@@ -206,6 +213,13 @@ class SamInferenceManager(QObject):
         if worker in self._pending_workers:
             self._pending_workers.remove(worker)
     
+    def _on_done(self, request_id: int):
+        """Every worker ends here (finished, failed or cancelled): release it."""
+        for worker in self._pending_workers[:]:
+            if worker.request.request_id == request_id:
+                self._cleanup_worker(worker)
+                break
+
     def _on_started(self, request_id: int):
         if request_id == self._current_request_id:
             self.status_changed.emit("SAM: Processing...")

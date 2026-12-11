@@ -5,7 +5,7 @@ import copy
 import math
 import time
 import uuid
-from typing import Optional, Tuple
+from typing import Tuple
 
 import cv2
 import numpy as np

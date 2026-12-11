@@ -34,7 +34,7 @@ import json
 import math
 import random
 import time
-from pathlib import Path
+from src.io.image_io import imread as _imread  # unicode-safe, EXIF orientation applied
 from typing import Any, Dict, List, Optional
 
 import numpy as np
@@ -94,7 +94,7 @@ class Sam2ImageDataset:
         from training.utils.data_utils import Frame, Object, VideoDatapoint
         from ..dataset.masks import polygon_to_mask
         rec = self.records[idx]
-        img = cv2.imread(rec["path"], cv2.IMREAD_COLOR)
+        img = _imread(rec["path"], cv2.IMREAD_COLOR)
         if img is None:
             return None
         img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
@@ -261,7 +261,7 @@ def validate(model, records, device: str, max_instances: int, amp_dtype) -> Dict
         for rec in records:
             if seen >= max_instances:
                 break
-            img = cv2.cvtColor(cv2.imread(rec["path"]), cv2.COLOR_BGR2RGB)
+            img = cv2.cvtColor(_imread(rec["path"]), cv2.COLOR_BGR2RGB)
             pred.set_image(img)
             for _, _, poly in rec["instances"]:
                 if seen >= max_instances:
@@ -314,7 +314,6 @@ def train_sam2(ctx, adapter):
     from ..adapters.base import TrainResult
     from ..adapters.sam2 import CONFIG_OF, ensure_sam2_weights
     from ..dataset import DatasetStore
-    from ..jobs.context import StopRequested
     from ..safety import load_weights_only
 
     exp = ctx.experiment

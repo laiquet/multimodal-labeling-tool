@@ -89,9 +89,8 @@ def _ensure_size(image: ImageEntry):
     """Images never opened in the viewer have no size yet; read it from the file."""
     if image.width > 0 and image.height > 0:
         return
-    from PIL import Image
-    with Image.open(image.path) as im:
-        image.width, image.height = im.size
+    from .image_io import image_size
+    image.width, image.height = image_size(image.path)
 
 
 def _unique_stems(images: Sequence[ImageEntry]) -> Dict[int, str]:
@@ -167,7 +166,7 @@ def export_split(project: Project, output_dir: str, fmt: str,
 
             if fmt == "sam2":
                 data = SAM2Exporter.build_image_data(image, done + 1, image_name)
-                with open(label_dir / (stem + ".json"), "w") as f:
+                with open(label_dir / (stem + ".json"), "w", encoding="utf-8") as f:
                     json.dump(data, f, indent=2)
             else:
                 # Images without annotations get an empty label file (background)

@@ -56,9 +56,9 @@ class ClassTable:
 
 
 def image_size(path: Path) -> Tuple[int, int]:
-    from PIL import Image
-    with Image.open(path) as im:
-        return im.size
+    """Displayed (EXIF-oriented) size, as Ultralytics and the annotation tool use."""
+    from src.io.image_io import image_size as oriented_size
+    return oriented_size(str(path))
 
 
 def file_id(path: Path) -> str:

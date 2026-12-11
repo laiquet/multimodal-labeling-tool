@@ -3,13 +3,12 @@ YOLO Panel - Settings dock widget for YOLO auto-labeling.
 """
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
-    QLabel, QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox,
-    QPushButton, QFileDialog, QGroupBox, QCheckBox, QProgressBar,
-    QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView
+    QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox,
+    QPushButton, QFileDialog, QGroupBox, QCheckBox, QProgressBar
 )
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Signal
 
-from typing import Dict, List, Optional
+from typing import Dict, List
 from ..yolo import YoloSettings
 
 
