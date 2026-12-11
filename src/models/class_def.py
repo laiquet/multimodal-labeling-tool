@@ -1,7 +1,7 @@
 """
 Class definition model.
 """
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional
 import colorsys
 
@@ -44,5 +44,5 @@ class ClassDefinition:
 def create_default_classes() -> list:
     """Create a default set of classes."""
     return [
-        ClassDefinition(0, "spot", DEFAULT_COLORS[0]),
+        ClassDefinition(0, "object", DEFAULT_COLORS[0]),
     ]

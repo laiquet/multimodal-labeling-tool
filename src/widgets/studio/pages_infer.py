@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import time
 from pathlib import Path
+from src.io.image_io import imread as _imread  # unicode-safe, EXIF orientation applied
 from typing import Any, Dict, List, Optional
 
 import numpy as np
@@ -13,7 +14,7 @@ from PySide6.QtWidgets import (
     QPushButton, QSpinBox, QSplitter, QVBoxLayout, QWidget,
 )
 
-from .common import (ImageView, Table, class_color, confirm, draw_overlays, error, fmt_num, numpy_to_pixmap,
+from .common import (ImageView, Table, class_color, confirm, draw_overlays, error, numpy_to_pixmap,
                      run_async)
 
 VIDEO_FILTER = "Videos (*.mp4 *.avi *.mov *.mkv *.webm *.m4v)"
@@ -61,10 +62,9 @@ def save_review_project(paths: List[str], results: Dict[str, List[Dict[str, Any]
     from src.io.project_io import ProjectIO
     from src.models import Project, ImageEntry
     from src.studio.inference import predictions_to_proposals
-    import cv2
     proj = Project(name=Path(out_file).stem, classes=[])
     for p in paths:
-        img = cv2.imread(p)
+        img = _imread(p)
         h, w = (img.shape[:2] if img is not None else (0, 0))
         proj.images.append(ImageEntry(path=str(Path(p).resolve()), width=w, height=h))
     n = 0
@@ -244,7 +244,7 @@ class InferencePage(QWidget):
     # -- inputs -----------------------------------------------------------------------
     def _load(self, path: str, project_index: Optional[int] = None):
         import cv2
-        img = cv2.imread(path)
+        img = _imread(path)
         if img is None:
             error(self, f"Cannot read {path}")
             return False
@@ -632,7 +632,7 @@ class ActiveLearningPage(QWidget):
         r = self.table.current_row()
         if not r:
             return
-        img = cv2.imread(r["path"])
+        img = _imread(r["path"])
         if img is not None:
             rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
             self.view.set_pixmap(_overlay_preds(rgb, [p for p in self._preds.get(r["path"], [])

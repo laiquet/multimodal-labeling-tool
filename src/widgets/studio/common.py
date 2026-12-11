@@ -523,7 +523,7 @@ class ParamForm(QWidget):
     def _apply_visibility(self):
         show_adv = self.advanced.isChecked()
         boxes = {}
-        for name, (p, w, get, set_, label, row, box) in self._editors.items():
+        for p, _w, _get, _set, label, row, box in self._editors.values():
             vis = show_adv or not p.advanced
             label.setVisible(vis)
             row.setVisible(vis)

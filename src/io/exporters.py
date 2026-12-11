@@ -2,12 +2,45 @@
 Export functionality for YOLO and COCO formats.
 """
 import json
+import logging
 import os
 from pathlib import Path
-from typing import List, Dict, Optional, Tuple
+from typing import List, Dict, Optional, Sequence
 from datetime import datetime
 
 from ..models import Project, ImageEntry, PolygonAnnotation, BBoxAnnotation, OBBAnnotation, KeypointAnnotation
+
+log = logging.getLogger(__name__)
+
+
+def _check_unique_stems(images: Sequence[ImageEntry]):
+    """Raise ValueError if two images would get the same label file (e.g. a.jpg and a.png)."""
+    seen: Dict[str, str] = {}
+    clashes = []
+    for img in images:
+        key = Path(img.filename).stem.lower()
+        if key in seen:
+            clashes.append(f"{seen[key]} / {img.path}")
+        else:
+            seen[key] = img.path
+    if clashes:
+        raise ValueError("These images would share a label file name (use the split export, which "
+                         "renames them):\n" + "\n".join(clashes[:10]))
+
+
+def _coco_file_names(images: Sequence[ImageEntry]) -> List[str]:
+    """
+    COCO file_name per image: the bare file name, or, when two images share a
+    name, the path relative to the folder all images have in common.
+    """
+    names = [img.filename for img in images]
+    if len({n.lower() for n in names}) == len(names):
+        return names
+    try:
+        root = os.path.commonpath([os.path.dirname(os.path.abspath(img.path)) for img in images])
+        return [Path(os.path.relpath(img.path, root)).as_posix() for img in images]
+    except ValueError:  # Different drives: fall back to full paths
+        return [Path(img.path).as_posix() for img in images]
 
 
 class YOLOExporter:
@@ -47,26 +80,28 @@ class YOLOExporter:
             labels_dir = output_path / "labels"
             labels_dir.mkdir(parents=True, exist_ok=True)
             
+            labeled = [img for img in project.images if img.labels]
+            # Labels sit next to the original images here, so they must keep the image's name
+            _check_unique_stems(labeled)
+
             # Write class names
             cls._write_classes(project, output_path)
             
-            # Export each image
-            for image in project.images:
-                if not image.labels:
-                    continue
-                
+            from .keypoint_io import ensure_image_size
+            for image in labeled:
+                ensure_image_size(image)  # Images never opened have no size yet
                 label_file = labels_dir / (Path(image.filename).stem + ".txt")
                 cls.write_label_file(label_file, cls.label_lines(image, task))
             
             return True
         
-        except Exception as e:
-            print(f"Export error: {e}")
+        except Exception:
+            log.exception("YOLO export failed")
             return False
     
     @classmethod
     def write_label_file(cls, label_file: Path, lines: List[str]):
-        with open(label_file, 'w') as f:
+        with open(label_file, 'w', encoding='utf-8') as f:
             f.write('\n'.join(lines) + '\n' if lines else '')
     
     @classmethod
@@ -103,11 +138,16 @@ class YOLOExporter:
         else:
             x, y, w, h = ann.x, ann.y, ann.width, ann.height
         
-        # Normalize coordinates and clip to bounds
-        cx = max(0, min(1, (x + w/2) / width))
-        cy = max(0, min(1, (y + h/2) / height))
-        nw = max(0, min(1, w / width))
-        nh = max(0, min(1, h / height))
+        # Clip the corners to the image, then take center and size of what is
+        # left (clipping center and size separately would grow the box)
+        x0, x1 = max(0.0, x), min(float(width), x + w)
+        y0, y1 = max(0.0, y), min(float(height), y + h)
+        if x1 <= x0 or y1 <= y0:
+            return None  # Entirely outside the image
+        cx = (x0 + x1) / 2 / width
+        cy = (y0 + y1) / 2 / height
+        nw = (x1 - x0) / width
+        nh = (y1 - y0) / height
         return f"{ann.class_id} {cx:.6f} {cy:.6f} {nw:.6f} {nh:.6f}"
     
     @classmethod
@@ -156,7 +196,7 @@ class YOLOExporter:
         """
         # classes.txt
         classes_file = output_path / "classes.txt"
-        with open(classes_file, 'w') as f:
+        with open(classes_file, 'w', encoding='utf-8') as f:
             for c in sorted(project.classes, key=lambda x: x.id):
                 f.write(f"{c.name}\n")
         
@@ -169,8 +209,8 @@ class YOLOExporter:
         by_id = {c.id: c.name for c in project.classes}
         nc = max(by_id) + 1 if by_id else 0
         
-        with open(data_yaml, 'w') as f:
-            f.write(f"# YOLO Dataset\n")
+        with open(data_yaml, 'w', encoding='utf-8') as f:
+            f.write("# YOLO Dataset\n")
             f.write(f"# Generated: {datetime.now().isoformat()}\n\n")
             # No 'path:' key on purpose: Ultralytics then resolves the split
             # folders relative to this file, so the dataset can be moved
@@ -207,21 +247,21 @@ class YOLOExporter:
         discovered_class_ids = set()
         
         if not os.path.exists(label_file):
-            print(f"Label file not found: {label_file}")
+            log.warning(f"Label file not found: {label_file}")
             return annotations, discovered_class_ids
         
         if image.width <= 0 or image.height <= 0:
-            print(f"Image dimensions not available: width={image.width}, height={image.height}")
+            log.warning(f"Image dimensions not available: width={image.width}, height={image.height}")
             return annotations, discovered_class_ids
         
-        print(f"[YOLO Import] Importing from: {label_file}")
-        print(f"[YOLO Import] Image size: {image.width}x{image.height}")
+        log.debug(f"[YOLO Import] Importing from: {label_file}")
+        log.debug(f"[YOLO Import] Image size: {image.width}x{image.height}")
         
         try:
             with open(label_file, 'r', encoding='utf-8-sig') as f:
                 lines = f.readlines()
             
-            print(f"[YOLO Import] File has {len(lines)} lines")
+            log.debug(f"[YOLO Import] File has {len(lines)} lines")
             
             for line_num, line in enumerate(lines, 1):
                 line = line.strip()
@@ -230,7 +270,7 @@ class YOLOExporter:
                 
                 parts = line.split()
                 if len(parts) < 5:
-                    print(f"[YOLO Import] Line {line_num}: skipped (only {len(parts)} parts)")
+                    log.debug(f"[YOLO Import] Line {line_num}: skipped (only {len(parts)} parts)")
                     continue
                 
                 try:
@@ -238,7 +278,7 @@ class YOLOExporter:
                     discovered_class_ids.add(class_id)
                     values = [float(v) for v in parts[1:]]
                 except ValueError as ve:
-                    print(f"[YOLO Import] Line {line_num}: parse error: {ve}")
+                    log.debug(f"[YOLO Import] Line {line_num}: parse error: {ve}")
                     continue
                 
                 # Handle optional trailing confidence value
@@ -249,7 +289,7 @@ class YOLOExporter:
                     # Odd number of values — last value is confidence
                     confidence = values[-1]
                     values = values[:-1]
-                    print(f"[YOLO Import] Line {line_num}: stripped trailing confidence={confidence:.4f}")
+                    log.debug(f"[YOLO Import] Line {line_num}: stripped trailing confidence={confidence:.4f}")
                 
                 # Determine if detection (4 values) or segmentation (6+ values)
                 if len(values) == 4:
@@ -297,13 +337,13 @@ class YOLOExporter:
                         )
                         annotations.append(ann)
                 else:
-                    print(f"[YOLO Import] Line {line_num}: skipped ({len(values)} values, unrecognized format)")
+                    log.debug(f"[YOLO Import] Line {line_num}: skipped ({len(values)} values, unrecognized format)")
             
-            print(f"[YOLO Import] Parsed {len(annotations)} annotations, class IDs: {discovered_class_ids}")
+            log.debug(f"[YOLO Import] Parsed {len(annotations)} annotations, class IDs: {discovered_class_ids}")
             return annotations, discovered_class_ids
             
         except Exception as e:
-            print(f"YOLO import error: {e}")
+            log.warning(f"YOLO import error: {e}")
             import traceback
             traceback.print_exc()
             return [], set()
@@ -328,15 +368,15 @@ class YOLOExporter:
         discovered_class_ids = set()
         
         if not os.path.exists(label_file):
-            print(f"Label file not found: {label_file}")
+            log.warning(f"Label file not found: {label_file}")
             return annotations, discovered_class_ids
         
         if image.width <= 0 or image.height <= 0:
-            print("Image dimensions not available")
+            log.warning("Image dimensions not available")
             return annotations, discovered_class_ids
         
         try:
-            with open(label_file, 'r') as f:
+            with open(label_file, 'r', encoding='utf-8') as f:
                 lines = f.readlines()
             
             for line in lines:
@@ -371,7 +411,7 @@ class YOLOExporter:
             return annotations, discovered_class_ids
             
         except Exception as e:
-            print(f"YOLO OBB import error: {e}")
+            log.warning(f"YOLO OBB import error: {e}")
             return [], set()
 
     @classmethod
@@ -453,10 +493,10 @@ class YOLOExporter:
                         with open(candidate, 'r', encoding='utf-8-sig') as f:
                             names = [line.strip() for line in f if line.strip()]
                         if names:
-                            print(f"[YOLO Import] Found label map: {candidate} ({len(names)} classes)")
+                            log.debug(f"[YOLO Import] Found label map: {candidate} ({len(names)} classes)")
                             return names
                     except Exception as e:
-                        print(f"[YOLO Import] Error reading {candidate}: {e}")
+                        log.debug(f"[YOLO Import] Error reading {candidate}: {e}")
         
         return None
 
@@ -497,6 +537,7 @@ class COCOExporter:
                 coco["categories"].append(category)
 
             # Images and annotations
+            file_names = _coco_file_names(project.images)
             ann_id = 1
             for img_idx, image in enumerate(project.images):
                 img_id = img_idx + 1
@@ -505,7 +546,7 @@ class COCOExporter:
 
                 coco["images"].append({
                     "id": img_id,
-                    "file_name": image.filename,
+                    "file_name": file_names[img_idx],
                     "width": image.width,
                     "height": image.height,
                 })
@@ -542,20 +583,20 @@ class COCOExporter:
                     coco["annotations"].append(coco_ann)
                     ann_id += 1
             
-            with open(output_file, 'w') as f:
+            with open(output_file, 'w', encoding='utf-8') as f:
                 json.dump(coco, f, indent=2)
             
             return True
             
-        except Exception as e:
-            print(f"COCO export error: {e}")
+        except Exception:
+            log.exception("COCO export failed")
             return False
     
     @classmethod
     def import_annotations(cls, coco_file: str, project: Project) -> bool:
         """Import annotations from COCO JSON."""
         try:
-            with open(coco_file, 'r') as f:
+            with open(coco_file, 'r', encoding='utf-8') as f:
                 coco = json.load(f)
             
             # Build lookup maps
@@ -615,7 +656,7 @@ class COCOExporter:
             return True
             
         except Exception as e:
-            print(f"COCO import error: {e}")
+            log.warning(f"COCO import error: {e}")
             return False
 
 
@@ -635,25 +676,25 @@ class SAM2Exporter:
     def export(cls, project: Project, output_dir: str) -> bool:
         """Export to SAM 2 format - one JSON file per image."""
         try:
-            import numpy as np
             output_path = Path(output_dir)
             output_path.mkdir(parents=True, exist_ok=True)
-            
+            _check_unique_stems([img for img in project.images if img.labels])
+
+            from .keypoint_io import ensure_image_size
             for img_idx, image in enumerate(project.images):
                 if not image.labels:
                     continue
+                ensure_image_size(image)
                 
                 # Write JSON file for this image
                 json_file = output_path / (Path(image.filename).stem + ".json")
-                with open(json_file, 'w') as f:
+                with open(json_file, 'w', encoding='utf-8') as f:
                     json.dump(cls.build_image_data(image, img_idx + 1), f, indent=2)
             
             return True
             
-        except Exception as e:
-            print(f"SAM 2 export error: {e}")
-            import traceback
-            traceback.print_exc()
+        except Exception:
+            log.exception("SAM 2 export failed")
             return False
     
     @classmethod
@@ -735,29 +776,21 @@ class SAM2Exporter:
     
     @classmethod
     def _mask_to_rle(cls, mask) -> str:
-        """Convert binary mask to RLE string (COCO-style)."""
+        """
+        Binary mask to uncompressed COCO-style RLE: run lengths in column-major
+        order, alternating background/foreground and always starting with a
+        (possibly empty) background run.
+        """
         import numpy as np
-        # Flatten in Fortran order (column-major) as per COCO RLE
-        pixels = mask.flatten(order='F')
-        
-        # Find run lengths
-        runs = []
-        prev = 0
-        count = 0
-        
-        for pixel in pixels:
-            if pixel == prev:
-                count += 1
-            else:
-                runs.append(count)
-                count = 1
-                prev = pixel
-        runs.append(count)
-        
-        # If starts with 1, prepend 0
+        pixels = (np.asarray(mask).flatten(order='F') > 0).astype(np.int8)
+        if pixels.size == 0:
+            return ""
+        # Positions where the value changes, plus both ends
+        changes = np.flatnonzero(np.diff(pixels)) + 1
+        bounds = np.concatenate(([0], changes, [pixels.size]))
+        runs = np.diff(bounds).tolist()
         if pixels[0] == 1:
-            runs = [0] + runs
-        
+            runs = [0] + runs  # The first run must be background
         return " ".join(map(str, runs))
     
     @classmethod
@@ -777,11 +810,11 @@ class SAM2Exporter:
         annotations = []
         
         if not os.path.exists(json_file):
-            print(f"SAM 2 label file not found: {json_file}")
+            log.warning(f"SAM 2 label file not found: {json_file}")
             return annotations
         
         try:
-            with open(json_file, 'r') as f:
+            with open(json_file, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             
             sam2_anns = data.get("annotations", [])
@@ -802,7 +835,7 @@ class SAM2Exporter:
                 points = cls._mask_to_polygon(mask)
                 
                 if len(points) >= 3:
-                    class_name = class_names[category_id] if class_names and category_id < len(class_names) else "spot"
+                    class_name = class_names[category_id] if class_names and category_id < len(class_names) else f"class_{category_id}"
                     
                     poly_ann = PolygonAnnotation(
                         class_id=category_id,
@@ -814,7 +847,7 @@ class SAM2Exporter:
             return annotations
             
         except Exception as e:
-            print(f"SAM 2 import error: {e}")
+            log.warning(f"SAM 2 import error: {e}")
             import traceback
             traceback.print_exc()
             return []
@@ -871,7 +904,7 @@ class SAM2Exporter:
             return points
             
         except ImportError:
-            print("OpenCV required for SAM 2 import")
+            log.warning("OpenCV required for SAM 2 import")
             return []
     
     @classmethod

@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from ..params import Param, ParamSchema, INT, FLOAT, BOOL, CHOICE, INT_LIST
+from ..params import Param, ParamSchema, INT, FLOAT, BOOL, CHOICE
 from .base import Capabilities, ExportFormat, ModelAdapter, ModelVariant, TrainResult
 
 SIZES = (("n", "Nano"), ("s", "Small"), ("m", "Medium"), ("l", "Large"), ("x", "Extra-large"))
@@ -361,7 +361,6 @@ class YoloAdapter(ModelAdapter):
                 state["final_eval"] = dict(trainer.metrics or {})
                 return
             state["train_epoch"] = None
-            ep = trainer.epoch + 1
             m = _epoch_metrics(trainer, task)
             m["epoch_time_s"] = time.time() - state["epoch_start"]
             m["throughput_img_s"] = state["throughput"]

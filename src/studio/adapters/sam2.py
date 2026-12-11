@@ -20,7 +20,8 @@ Licence: SAM 2 code and checkpoints are Apache-2.0.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from src.io.image_io import imread as _imread  # unicode-safe, EXIF orientation applied
+from typing import Any, Dict, List
 
 import numpy as np
 
@@ -239,7 +240,7 @@ class Sam2Predictor:
             key = str(image)
             if key == self._image_key:
                 return
-            arr = cv2.cvtColor(cv2.imread(key), cv2.COLOR_BGR2RGB)
+            arr = cv2.cvtColor(_imread(key), cv2.COLOR_BGR2RGB)
         else:
             key = id(image)
             arr = image

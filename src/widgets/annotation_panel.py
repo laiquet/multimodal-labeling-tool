@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QPixmap
 
-from typing import List, Optional, Union
+from typing import List, Union
 from collections import Counter
 from ..models import PolygonAnnotation, BBoxAnnotation, OBBAnnotation, KeypointAnnotation
 

@@ -5,7 +5,7 @@ from PySide6.QtCore import QObject, Signal, QRunnable, QThreadPool, QMutex
 from typing import List, Optional
 from dataclasses import dataclass
 
-from .yolo_service import YoloService, YoloResult, YoloSettings
+from .yolo_service import YoloService, YoloResult
 
 
 @dataclass

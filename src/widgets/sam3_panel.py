@@ -6,7 +6,7 @@ from PySide6.QtWidgets import (
     QLabel, QLineEdit, QDoubleSpinBox, QPushButton, 
     QGroupBox, QProgressBar
 )
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Signal
 
 
 class Sam3Panel(QWidget):

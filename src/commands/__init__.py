@@ -20,4 +20,32 @@ from .undo_commands import (
     CreateKeypointsCommand,
     DeleteKeypointsCommand,
     KeypointSchemaCommand,
+    DeleteClassCommand,
 )
+from .image_undo_stack import ImageUndoStack
+
+__all__ = [
+    "AddVertexCommand",
+    "MoveVertexCommand",
+    "InsertVertexCommand",
+    "DeleteVertexCommand",
+    "CreatePolygonCommand",
+    "DeletePolygonCommand",
+    "ChangeClassCommand",
+    "CreateBBoxCommand",
+    "DeleteBBoxCommand",
+    "CreateOBBCommand",
+    "DeleteOBBCommand",
+    "AcceptProposalCommand",
+    "RejectProposalCommand",
+    "AcceptAllProposalsCommand",
+    "RejectAllProposalsCommand",
+    "RotateImageCommand",
+    "EditGeometryCommand",
+    "SetTrackIdsCommand",
+    "CreateKeypointsCommand",
+    "DeleteKeypointsCommand",
+    "KeypointSchemaCommand",
+    "DeleteClassCommand",
+    "ImageUndoStack",
+]

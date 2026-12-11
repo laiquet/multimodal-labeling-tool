@@ -1,8 +1,8 @@
 """
 QGraphicsView with smooth zoom/pan for the annotation canvas.
 """
-from PySide6.QtWidgets import QGraphicsView, QApplication, QToolButton
-from PySide6.QtCore import Qt, Signal, QPointF, QRectF, QTimer
+from PySide6.QtWidgets import QGraphicsView, QToolButton
+from PySide6.QtCore import Qt, Signal, QPointF, QRectF
 from PySide6.QtGui import (
     QPainter, QWheelEvent, QMouseEvent, QKeyEvent, QTransform, QPen, QColor
 )

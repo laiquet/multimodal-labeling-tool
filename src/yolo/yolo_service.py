@@ -2,9 +2,11 @@
 YOLO model service for inference.
 """
 import numpy as np
+import logging
+log = logging.getLogger(__name__)
 from pathlib import Path
 from typing import List, Tuple, Optional, Dict, Any
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import hashlib
 import cv2
 from enum import Enum
@@ -15,7 +17,7 @@ try:
 except ImportError as e:
     YOLO_AVAILABLE = False
     YOLO = None
-    print(f"YOLO import failed: {e}")
+    log.warning(f"YOLO import failed: {e}")
 
 
 class OutputType(Enum):
@@ -113,26 +115,26 @@ class YoloService:
     def load_model(self) -> bool:
         """Load YOLO model from weights file."""
         if not YOLO_AVAILABLE:
-            print("YOLO not available. Install ultralytics: pip install ultralytics")
+            log.warning("YOLO not available. Install ultralytics: pip install ultralytics")
             return False
         
         if not self.settings.weights_path:
-            print("No YOLO weights path configured.")
+            log.warning("No YOLO weights path configured.")
             return False
         
         try:
             weights_path = Path(self.settings.weights_path)
             if not weights_path.exists():
-                print(f"Weights not found: {weights_path}")
+                log.warning(f"Weights not found: {weights_path}")
                 return False
             
             # Check if we need to reload (different weights)
             new_hash = self._compute_weights_hash(weights_path)
             if self._model and new_hash == self._weights_hash:
-                print("Model already loaded with same weights")
+                log.debug("Model already loaded with same weights")
                 return True
             
-            print(f"Loading YOLO model: {weights_path}...")
+            log.info(f"Loading YOLO model: {weights_path}...")
             
             # Load model
             self._model = YOLO(str(weights_path))
@@ -157,18 +159,18 @@ class YoloService:
                 try:
                     import torch
                     if not torch.cuda.is_available():
-                        print("CUDA not available, using CPU")
+                        log.warning("CUDA not available, using CPU")
                         device = "cpu"
                 except ImportError:
                     device = "cpu"
             
             kind = "pose" if self._is_pose else "segmentation" if self._is_segmentation else task
-            print(f"YOLO model loaded: {self._model_name} ({kind}) on {device}")
+            log.info(f"YOLO model loaded: {self._model_name} ({kind}) on {device}")
             return True
             
         except Exception as e:
             import traceback
-            print(f"Failed to load YOLO model: {e}")
+            log.warning(f"Failed to load YOLO model: {e}")
             traceback.print_exc()
             return False
     
@@ -267,7 +269,7 @@ class YoloService:
             
         except Exception as e:
             import traceback
-            print(f"YOLO prediction failed: {e}")
+            log.warning(f"YOLO prediction failed: {e}")
             traceback.print_exc()
             return None
     
@@ -313,7 +315,7 @@ class YoloService:
             return points
             
         except Exception as e:
-            print(f"Mask to polygon failed: {e}")
+            log.warning(f"Mask to polygon failed: {e}")
             return None
     
     def _compute_weights_hash(self, path: Path) -> str:
@@ -323,7 +325,7 @@ class YoloService:
             stat = path.stat()
             key_str = f"{path}:{stat.st_size}:{stat.st_mtime}"
             return hashlib.md5(key_str.encode()).hexdigest()[:16]
-        except:
+        except Exception:
             return ""
     
     def get_device_info(self) -> str:
@@ -340,6 +342,6 @@ class YoloService:
                 if torch.cuda.is_available():
                     name = torch.cuda.get_device_name(0)
                     return f"GPU: {name}"
-            except:
+            except Exception:
                 pass
         return "CPU"

@@ -2,6 +2,8 @@
 SAM-powered smart polygon tool.
 """
 from PySide6.QtCore import Qt, QPointF, Signal, QTimer
+import logging
+log = logging.getLogger(__name__)
 from PySide6.QtGui import QMouseEvent, QKeyEvent, QPen, QColor, QBrush
 from PySide6.QtWidgets import QGraphicsEllipseItem, QGraphicsRectItem, QGraphicsPathItem
 from shiboken6 import isValid
@@ -105,7 +107,7 @@ class SmartPolygonTool(BaseTool):
     def on_deactivate(self):
         # Auto-accept current candidate if there's one selected
         if self._candidates:
-            print(f"[{self._label}] Auto-accepting current candidate on tool switch")
+            log.debug(f"[{self._label}] Auto-accepting current candidate on tool switch")
             self._accept_current()
         else:
             self._cancel()
@@ -114,7 +116,7 @@ class SmartPolygonTool(BaseTool):
     def on_image_changing(self):
         """Auto-accept current candidate before image switch."""
         if self._candidates:
-            print(f"[{self._label}] Auto-accepting current candidate on image switch")
+            log.debug(f"[{self._label}] Auto-accepting current candidate on image switch")
             self._accept_current()
         else:
             self._cancel()
@@ -193,7 +195,7 @@ class SmartPolygonTool(BaseTool):
         """
         # Ignore stale results from previous sessions
         if session_id != -1 and session_id != self._inference_request_counter:
-            print(f"[{self._label}] Ignoring stale result from session {session_id}, current is {self._inference_request_counter}")
+            log.debug(f"[{self._label}] Ignoring stale result from session {session_id}, current is {self._inference_request_counter}")
             return
 
         # Prompts were all removed while inference was running
@@ -218,7 +220,7 @@ class SmartPolygonTool(BaseTool):
         # Otherwise a plain click auto-accepts the previous result
         # (enables rapid successive annotation).
         if self._candidates and not refine and self._box is None:
-            print(f"[{self._label}] Auto-accepting previous candidate on new click")
+            log.debug(f"[{self._label}] Auto-accepting previous candidate on new click")
             self._accept_current()
 
         x, y = scene_pos.x(), scene_pos.y()
@@ -245,7 +247,7 @@ class SmartPolygonTool(BaseTool):
         """A left press turned into a drag: begin a box prompt."""
         # A new box means a new object once the current one has a result
         if self._candidates:
-            print(f"[{self._label}] Auto-accepting previous candidate on new box")
+            log.debug(f"[{self._label}] Auto-accepting previous candidate on new box")
             self._accept_current()
         elif self._box is not None:
             self._remove_box()
@@ -394,7 +396,7 @@ class SmartPolygonTool(BaseTool):
             mask_area=self._candidate_pixel_areas[idx] if has_area else None,
         )
 
-        print(f"[{self._label}] Creating polygon with {len(points)} points, emitting polygon_created signal")
+        log.debug(f"[{self._label}] Creating polygon with {len(points)} points, emitting polygon_created signal")
         self.polygon_created.emit(annotation)
         self._reset_state()
         self.status_message.emit(f"{self._label}: polygon created! Draw a box or click to start again")

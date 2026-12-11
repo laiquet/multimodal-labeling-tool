@@ -6,6 +6,7 @@ Command-line batch mode (no window):
     python main.py stats  PROJECT.json
     python main.py studio [--workspace DIR]                 Training Studio window on its own
     python main.py studio-jobs list|run|cancel|resume ...   Training Studio job queue without a window
+    python main.py reset-settings [--yes]                   Forget window layout, recent files, SAM paths...
 
 Run `python main.py <command> --help` for all options.
 """
@@ -13,20 +14,20 @@ import argparse
 import sys
 from pathlib import Path
 
-COMMANDS = ("plot", "check", "stats", "studio", "studio-jobs")
+from .io.image_io import image_size
+
+COMMANDS = ("plot", "check", "stats", "studio", "studio-jobs", "reset-settings")
 
 
 def _load_entries(images_dir: str, labels_dir, classes_file):
     """(image path, width, height, annotations) for every image in the folder."""
     from .io import label_plotter as lp
-    from PIL import Image
 
     names = lp.read_class_names(classes_file) if classes_file else None
     labelmaps = {}
     for path in lp.list_images(images_dir):
         label = lp.find_label(path, labels_dir)
-        with Image.open(path) as im:  # Header only
-            width, height = im.size
+        width, height = image_size(path)  # Header only, EXIF orientation applied
         annotations = []
         if label:
             class_names = names
@@ -171,7 +172,27 @@ def build_parser() -> argparse.ArgumentParser:
     sj.add_argument("--force", action="store_true", help="cancel: kill the worker instead of a graceful stop")
     sj.add_argument("--device", help="resume: device to use (default: the previous one)")
     sj.set_defaults(func=cmd_studio_jobs)
+
+    rs = sub.add_parser("reset-settings",
+                        help="Forget the app's saved settings (window layout, recent projects, SAM/YOLO paths)")
+    rs.add_argument("--yes", action="store_true", help="Don't ask for confirmation")
+    rs.set_defaults(func=cmd_reset_settings)
     return parser
+
+
+def cmd_reset_settings(args) -> int:
+    """Clear the QSettings store the app keeps between sessions. Projects are not touched."""
+    from PySide6.QtCore import QSettings
+    settings = QSettings("ImageAnnotator", "ImageAnnotator")
+    if not args.yes:
+        answer = input(f"Clear all saved settings in {settings.fileName()}? Projects are not affected. [y/N] ")
+        if answer.strip().lower() not in ("y", "yes"):
+            print("Nothing changed.")
+            return 1
+    settings.clear()
+    settings.sync()
+    print("Settings cleared.")
+    return 0
 
 
 def _workspace(path):

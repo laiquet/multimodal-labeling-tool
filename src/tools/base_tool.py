@@ -5,7 +5,7 @@ from PySide6.QtCore import QObject, Signal, QPointF
 from PySide6.QtGui import QMouseEvent, QKeyEvent
 from PySide6.QtWidgets import QGraphicsView
 
-from abc import ABC, abstractmethod
+from abc import abstractmethod
 from enum import Enum, auto
 
 

@@ -4,3 +4,22 @@ from .keypoints import (
     Keypoint, KeypointSchema, KeypointAnnotation, NOT_LABELED, OCCLUDED, VISIBLE, VISIBILITY_NAMES,
 )
 from .class_def import ClassDefinition
+
+__all__ = [
+    "Project",
+    "ImageEntry",
+    "Annotation",
+    "PolygonAnnotation",
+    "BBoxAnnotation",
+    "OBBAnnotation",
+    "AnnotationSource",
+    "LabelStatus",
+    "Keypoint",
+    "KeypointSchema",
+    "KeypointAnnotation",
+    "NOT_LABELED",
+    "OCCLUDED",
+    "VISIBLE",
+    "VISIBILITY_NAMES",
+    "ClassDefinition",
+]

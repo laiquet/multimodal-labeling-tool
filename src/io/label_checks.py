@@ -4,7 +4,7 @@ duplicate shapes, shapes outside the image, unknown and rare classes, and
 unreviewed proposals.
 """
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import List, Optional
 
 from ..models import LabelStatus, KeypointAnnotation
@@ -34,9 +34,8 @@ def _image_size(image):
     if image.width > 0 and image.height > 0:
         return image.width, image.height
     try:
-        from PIL import Image
-        with Image.open(image.path) as im:  # Reads the header only
-            return im.size
+        from .image_io import image_size
+        return image_size(image.path)  # Reads the header only
     except Exception:
         return 0, 0
 

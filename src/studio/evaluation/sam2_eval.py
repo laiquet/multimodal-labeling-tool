@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import time
 from pathlib import Path
+from src.io.image_io import imread as _imread  # unicode-safe, EXIF orientation applied
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -90,7 +91,7 @@ def evaluate_sam2(ws, model: Dict[str, Any], version_id: str, split: str, option
         if not insts or seen >= max_instances:
             continue
         path = im.resolve_path(ws.root)
-        img = cv2.cvtColor(cv2.imread(path), cv2.COLOR_BGR2RGB)
+        img = cv2.cvtColor(_imread(path), cv2.COLOR_BGR2RGB)
         rec = {"image_id": im.image_id, "file_name": im.file_name, "path": path, "project_index": im.project_index,
                "instances": []}
         for inst in insts:

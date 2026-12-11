@@ -25,7 +25,7 @@ import numpy as np
 
 from ..db import new_id
 from ..dataset.manifest import DatasetManifest, KIND_POLYGON, KIND_OBB
-from ..dataset.masks import polygon_to_mask, bbox_to_mask
+from ..dataset.masks import polygon_to_mask
 from .metrics import GT, Det, ImageEval, coco_ap, operating_point, f1_curve, semantic_scores
 
 

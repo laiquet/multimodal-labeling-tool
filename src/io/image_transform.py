@@ -9,6 +9,8 @@ half-pixel shift before warping.
 Angles are in degrees, positive = clockwise on screen (y axis points down).
 """
 import copy
+import logging
+log = logging.getLogger(__name__)
 import math
 import os
 import shutil
@@ -107,14 +109,12 @@ def angle_to_nearest_axis(x1: float, y1: float, x2: float, y2: float) -> float:
 # ---------------------------------------------------------------------------
 
 def read_image(path: str) -> Optional[np.ndarray]:
-    """Read an image preserving channels/bit depth (unicode-path safe)."""
-    try:
-        data = np.fromfile(path, dtype=np.uint8)
-    except OSError:
-        return None
-    if data.size == 0:
-        return None
-    return cv2.imdecode(data, cv2.IMREAD_UNCHANGED)
+    """
+    Read an image preserving channels/bit depth (unicode-path safe), turned by
+    its EXIF orientation: the pixels as displayed, which the annotations refer to.
+    """
+    from .image_io import imread
+    return imread(path, cv2.IMREAD_UNCHANGED)
 
 
 def rotate_pixels(image: np.ndarray, angle: float,
@@ -185,7 +185,7 @@ def backup_original(path: str) -> Optional[str]:
         shutil.copy2(src, dst)
         return str(dst)
     except OSError as e:
-        print(f"[Rotation] Could not back up original {src}: {e}")
+        log.warning(f"[Rotation] Could not back up original {src}: {e}")
         return None
 
 

@@ -3,6 +3,8 @@ SAM (Segment Anything Model) service for inference.
 Supports both original SAM (.pth) and SAM 2 (.pt) checkpoints.
 """
 import numpy as np
+import logging
+log = logging.getLogger(__name__)
 from pathlib import Path
 from typing import List, Tuple, Optional, Dict
 from dataclasses import dataclass
@@ -11,6 +13,7 @@ import os
 import cv2
 import shutil
 import threading
+from ..io.image_io import imread  # unicode-safe, EXIF orientation applied
 
 # Detected SAM 2 variants and (when linking fails) checkpoint copies, reused across runs
 _SAM2_CACHE_DIR = Path.home() / ".cache" / "image-annotator" / "sam2"
@@ -30,7 +33,7 @@ try:
 except ImportError:
     pass
 except Exception as e:
-    print(f"SAM import error: {e}")
+    log.warning(f"SAM import error: {e}")
 
 # SAM 2 (sam2 / segment-anything-2)
 SAM2_AVAILABLE = False
@@ -41,7 +44,7 @@ try:
 except ImportError:
     pass
 except Exception as e:
-    print(f"SAM2 import error: {e}")
+    log.warning(f"SAM2 import error: {e}")
 
 # Ultralytics SAM (fallback for .pt when sam2 library is not installed)
 ULTRALYTICS_SAM_AVAILABLE = False
@@ -51,10 +54,10 @@ try:
 except ImportError:
     pass
 except Exception as e:
-    print(f"Ultralytics SAM import error: {e}")
+    log.warning(f"Ultralytics SAM import error: {e}")
 
 if not SAM_AVAILABLE and not SAM2_AVAILABLE and not ULTRALYTICS_SAM_AVAILABLE:
-    print("Neither SAM, SAM2, nor ultralytics SAM is installed. "
+    log.warning("Neither SAM, SAM2, nor ultralytics SAM is installed. "
           "Install segment-anything (for .pth), sam2 (for .pt), "
           "or ultralytics (for .pt via ultralytics).")
 
@@ -159,6 +162,9 @@ class SamService:
         self._current_image_array = None
         # Inference workers run on a thread pool; the predictors hold per-image state
         self._lock = threading.Lock()
+        # Held by a caller across set_image() + predict() so another thread can't
+        # swap the image in between (the result would belong to the wrong image)
+        self.request_lock = threading.RLock()
     
     @property
     def is_available(self) -> bool:
@@ -211,29 +217,29 @@ class SamService:
     def load_model(self) -> bool:
         """Load SAM model from checkpoint."""
         if not TORCH_AVAILABLE:
-            print("PyTorch not available. Install torch.")
+            log.warning("PyTorch not available. Install torch.")
             return False
         
         if not self.settings.checkpoint_path:
-            print("No SAM checkpoint path configured.")
+            log.warning("No SAM checkpoint path configured.")
             return False
         
         try:
             checkpoint_path = Path(self.settings.checkpoint_path)
             if not checkpoint_path.exists():
-                print(f"Checkpoint not found: {checkpoint_path}")
+                log.warning(f"Checkpoint not found: {checkpoint_path}")
                 return False
             
             # Check if we need to reload (different weights)
             new_hash = self._compute_weights_hash(checkpoint_path)
             if self._predictor and new_hash == getattr(self, '_weights_hash', ''):
-                print("Model already loaded with same weights")
+                log.debug("Model already loaded with same weights")
                 return True
             
             # Determine device
             device = self.settings.device
             if device == "cuda" and not torch.cuda.is_available():
-                print("CUDA not available, falling back to CPU")
+                log.warning("CUDA not available, falling back to CPU")
                 device = "cpu"
                 self.settings.device = device
             
@@ -249,14 +255,14 @@ class SamService:
             
         except Exception as e:
             import traceback
-            print(f"Failed to load SAM model: {e}")
+            log.warning(f"Failed to load SAM model: {e}")
             traceback.print_exc()
             return False
     
     def _load_sam1(self, checkpoint_path: Path, device: str) -> bool:
         """Load original SAM model (.pth)."""
         if not SAM_AVAILABLE:
-            print("segment-anything not installed. Install it for .pth checkpoints.")
+            log.warning("segment-anything not installed. Install it for .pth checkpoints.")
             return False
         
         # Auto-detect model type from filename
@@ -272,7 +278,7 @@ class SamService:
         
         self.settings.model_type = model_type
         
-        print(f"Loading SAM model: {model_type} on {device}...")
+        log.info(f"Loading SAM model: {model_type} on {device}...")
         
         sam = sam_model_registry[model_type](checkpoint=str(checkpoint_path))
         sam.to(device=device)
@@ -280,7 +286,7 @@ class SamService:
         self._predictor = SamPredictor(sam)
         self._is_sam2 = False
         self._weights_hash = self._compute_weights_hash(checkpoint_path)
-        print(f"SAM model loaded successfully on {device}")
+        log.info(f"SAM model loaded successfully on {device}")
         return True
     
     def _load_sam2(self, checkpoint_path: Path, device: str) -> bool:
@@ -290,32 +296,32 @@ class SamService:
             model_cfg = self._resolve_sam2_config(checkpoint_path)
             if model_cfg:
                 try:
-                    print(f"Loading SAM 2 model: {checkpoint_path.name} (config: {model_cfg}) on {device}...")
+                    log.info(f"Loading SAM 2 model: {checkpoint_path.name} (config: {model_cfg}) on {device}...")
                     sam2_model = build_sam2(model_cfg, str(checkpoint_path), device=device)
                     self._predictor = SAM2ImagePredictor(sam2_model)
                     self._is_sam2 = True
                     self._weights_hash = self._compute_weights_hash(checkpoint_path)
-                    print(f"SAM 2 model loaded successfully on {device}")
+                    log.info(f"SAM 2 model loaded successfully on {device}")
                     return True
                 except Exception as e:
-                    print(f"sam2 library load failed: {e}, trying ultralytics fallback...")
+                    log.warning(f"sam2 library load failed: {e}, trying ultralytics fallback...")
             else:
-                print(f"Could not determine SAM 2 config for: {checkpoint_path.name}, trying ultralytics fallback...")
+                log.warning(f"Could not determine SAM 2 config for: {checkpoint_path.name}, trying ultralytics fallback...")
         
         # Strategy 2: Use ultralytics SAM (no config needed)
         if ULTRALYTICS_SAM_AVAILABLE:
             return self._load_sam2_ultralytics(checkpoint_path, device)
         
-        print("Neither sam2 nor ultralytics SAM is available. "
+        log.warning("Neither sam2 nor ultralytics SAM is available. "
               "Install ultralytics (pip install ultralytics) or sam2.")
         return False
     
     def _load_sam3(self, checkpoint_path: Path, device: str) -> bool:
         """Load SAM 3 as an interactive (point/box prompted) model via ultralytics."""
         if not ULTRALYTICS_SAM_AVAILABLE:
-            print("ultralytics is required for SAM 3 point/box prompts.")
+            log.warning("ultralytics is required for SAM 3 point/box prompts.")
             return False
-        print(f"Loading SAM 3 interactive model: {checkpoint_path.name} on {device}...")
+        log.info(f"Loading SAM 3 interactive model: {checkpoint_path.name} on {device}...")
         return self._try_ultralytics_load(checkpoint_path, device)
 
     def _load_sam2_ultralytics(self, checkpoint_path: Path, device: str) -> bool:
@@ -327,7 +333,7 @@ class SamService:
         """
         import tempfile
         
-        print(f"Loading SAM 2 via ultralytics: {checkpoint_path.name} on {device}...")
+        log.info(f"Loading SAM 2 via ultralytics: {checkpoint_path.name} on {device}...")
         
         # Check if filename is already recognized by ultralytics
         recognized_names = [
@@ -343,7 +349,7 @@ class SamService:
         # Filename not recognized — detect variant and load through a link with a recognized name
         weights_hash = self._compute_weights_hash(checkpoint_path)
         variant_name = self._cached_variant(weights_hash, checkpoint_path)
-        print(f"Detected SAM 2 variant: {variant_name}")
+        log.info(f"Detected SAM 2 variant: {variant_name}")
 
         # Symlinks need admin rights on Windows; hard links don't (same drive only).
         # Last resort: one copy in the cache, reused on later loads.
@@ -359,7 +365,7 @@ class SamService:
                 except OSError:
                     cached = _SAM2_CACHE_DIR / weights_hash / variant_name
                     if not cached.exists():
-                        print(f"Copying checkpoint to cache (once): {cached}")
+                        log.info(f"Copying checkpoint to cache (once): {cached}")
                         cached.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(checkpoint_path.resolve(), cached)
                     return self._try_ultralytics_load(cached, device)
@@ -435,7 +441,7 @@ class SamService:
         self._current_image_path = None
         self._weights_hash = self._compute_weights_hash(Path(self.settings.checkpoint_path))
 
-        print(f"{'SAM 3' if self._is_sam3 else 'SAM 2'} model loaded via ultralytics on {device}")
+        log.info(f"{'SAM 3' if self._is_sam3 else 'SAM 2'} model loaded via ultralytics on {device}")
         return True
     
     def _cached_variant(self, weights_hash: str, checkpoint_path: Path) -> str:
@@ -458,7 +464,15 @@ class SamService:
     def _detect_sam2_variant_from_weights(self, checkpoint_path: Path) -> str:
         """Detect SAM 2 variant by inspecting checkpoint parameter count."""
         try:
-            ckpt = torch.load(str(checkpoint_path), map_location="cpu", weights_only=False)
+            try:
+                # Plain tensor checkpoints (official SAM 2 releases) load without unpickling objects
+                ckpt = torch.load(str(checkpoint_path), map_location="cpu", weights_only=True)
+            except Exception:
+                # A full pickle (e.g. an Ultralytics-saved model) can run code when loaded, and
+                # Ultralytics will load it the same way next: only use checkpoints you trust.
+                log.warning("%s is a full pickle checkpoint, not plain weights: only load files from "
+                            "sources you trust", checkpoint_path)
+                ckpt = torch.load(str(checkpoint_path), map_location="cpu", weights_only=False)
             
             # Navigate to the state dict
             state_dict = ckpt
@@ -482,7 +496,7 @@ class SamService:
                     if hasattr(v, 'numel'):
                         total_params += v.numel()
             
-            print(f"Checkpoint has ~{total_params / 1e6:.1f}M parameters")
+            log.debug(f"Checkpoint has ~{total_params / 1e6:.1f}M parameters")
             
             # Map parameter count to variant (approximate ranges)
             # SAM 2.1: tiny ~39M, small ~46M, base+ ~81M, large ~224M
@@ -496,7 +510,7 @@ class SamService:
                 return "sam2.1_l.pt"
                 
         except Exception as e:
-            print(f"Could not detect variant from weights ({e}), defaulting to sam2.1_l.pt")
+            log.warning(f"Could not detect variant from weights ({e}), defaulting to sam2.1_l.pt")
             return "sam2.1_l.pt"
     
     def unload_model(self):
@@ -532,7 +546,7 @@ class SamService:
                     return True
 
                 if image_array is None:
-                    bgr = cv2.imread(image_path)
+                    bgr = imread(image_path)
                     if bgr is None:
                         return False
                 else:
@@ -542,7 +556,7 @@ class SamService:
                 self._current_image_path = image_path
                 return True
             except Exception as e:
-                print(f"Failed to set image (ultralytics SAM): {e}")
+                log.warning(f"Failed to set image (ultralytics SAM): {e}")
                 return False
         
         # SAM 2 (sam2 library) manages its own internal state; skip our embedding cache
@@ -552,7 +566,7 @@ class SamService:
                     return True  # Already set
                 
                 if image_array is None:
-                    image_array = cv2.imread(image_path)
+                    image_array = imread(image_path)
                     if image_array is None:
                         return False
                     image_array = cv2.cvtColor(image_array, cv2.COLOR_BGR2RGB)
@@ -561,7 +575,7 @@ class SamService:
                 self._current_image_path = image_path
                 return True
             except Exception as e:
-                print(f"Failed to set image (SAM 2): {e}")
+                log.warning(f"Failed to set image (SAM 2): {e}")
                 return False
         
         # Original SAM path with embedding caching
@@ -575,7 +589,7 @@ class SamService:
         try:
             # Load image if not provided
             if image_array is None:
-                image_array = cv2.imread(image_path)
+                image_array = imread(image_path)
                 if image_array is None:
                     return False
                 image_array = cv2.cvtColor(image_array, cv2.COLOR_BGR2RGB)
@@ -590,7 +604,7 @@ class SamService:
             return True
             
         except Exception as e:
-            print(f"Failed to set image: {e}")
+            log.warning(f"Failed to set image: {e}")
             return False
     
     def predict(self, 
@@ -661,7 +675,7 @@ class SamService:
             return results
             
         except Exception as e:
-            print(f"SAM prediction failed: {e}")
+            log.warning(f"SAM prediction failed: {e}")
             return []
     
     def _predict_ultralytics(self,
@@ -671,7 +685,7 @@ class SamService:
                              ) -> List[Tuple[np.ndarray, float]]:
         """Run prediction via the ultralytics SAM 2 / SAM 3 predictor."""
         if self._current_image_path is None:
-            print("No image set for ultralytics SAM prediction")
+            log.warning("No image set for ultralytics SAM prediction")
             return []
 
         points = [[x, y] for x, y in positive_points]
@@ -736,7 +750,7 @@ class SamService:
             stat = path.stat()
             key_str = f"{path}:{stat.st_size}:{stat.st_mtime}"
             return hashlib.md5(key_str.encode()).hexdigest()[:16]
-        except:
+        except Exception:
             return ""
     
     def _get_cache_key(self, image_path: str) -> str:
@@ -744,7 +758,7 @@ class SamService:
         # Include file modification time for invalidation
         try:
             mtime = Path(image_path).stat().st_mtime
-        except:
+        except Exception:
             mtime = 0
         
         key_str = f"{image_path}:{mtime}:{self.settings.checkpoint_path}"

@@ -25,7 +25,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from ..models import (
     ImageEntry, KeypointAnnotation, Keypoint, KeypointSchema, NOT_LABELED, OCCLUDED, VISIBLE,
-    VISIBILITY_NAMES, PolygonAnnotation, OBBAnnotation, BBoxAnnotation,
+    VISIBILITY_NAMES, PolygonAnnotation, OBBAnnotation,
 )
 from ..models.keypoints import flip_idx_errors
 
@@ -55,9 +55,8 @@ def ensure_image_size(image: ImageEntry) -> bool:
     if image.width > 0 and image.height > 0:
         return True
     try:
-        from PIL import Image
-        with Image.open(image.path) as im:
-            image.width, image.height = im.size
+        from .image_io import image_size
+        image.width, image.height = image_size(image.path)
         return True
     except Exception:
         return False
@@ -276,7 +275,7 @@ class YoloPoseConfig:
             for key in ("train", "val", "test"):
                 if key in splits:
                     f.write(f"{key}: {splits[key]}\n")
-            f.write(f"\n# Keypoints: number of points, dims (2 = x,y; 3 = x,y,visibility)\n")
+            f.write("\n# Keypoints: number of points, dims (2 = x,y; 3 = x,y,visibility)\n")
             f.write(f"kpt_shape: [{self.num_keypoints}, {self.ndim}]\n")
             if self.flip_idx is not None:
                 f.write("# Index each keypoint becomes when the image is mirrored left-right\n")

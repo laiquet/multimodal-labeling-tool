@@ -3,7 +3,7 @@ Custom QGraphicsItem for polygon annotations.
 """
 from PySide6.QtWidgets import QGraphicsPathItem, QGraphicsItem
 from PySide6.QtCore import Qt, QPointF
-from PySide6.QtGui import QPen, QBrush, QColor, QPainterPath, QPainter
+from PySide6.QtGui import QPen, QBrush, QColor, QPainterPath
 
 from typing import List, Tuple, Optional
 

@@ -26,10 +26,11 @@ GLCM features are computed on the encoded 8-bit image, which is correct: they ar
 texture statistics over quantised grey levels, not photometric quantities.
 """
 import os
-import time
+import logging
+log = logging.getLogger(__name__)
 import numpy as np
 import pandas as pd
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageOps
 from PySide6.QtCore import QThread, Signal
 
 try:
@@ -163,7 +164,7 @@ class DataGeneratorWorker(QThread):
         lbls_det = {}
         for key, path in lbl_paths.items():
             try:
-                with open(path, 'r') as file:
+                with open(path, 'r', encoding='utf-8') as file:
                     content = file.readlines()
                     mini_list = []
                     for line in content:
@@ -172,7 +173,7 @@ class DataGeneratorWorker(QThread):
                             mini_list.append(parts)
                     lbls_det[key] = mini_list
             except Exception as e:
-                print(f"Error loading {path}: {e}")
+                log.warning(f"Error loading {path}: {e}")
                 lbls_det[key] = []
         return lbls_det
 
@@ -183,7 +184,7 @@ class DataGeneratorWorker(QThread):
             fish_id = int(parts[1])
             side = parts[-2] if len(parts) > 2 else ''
             return fish_id, side
-        except:
+        except Exception:
             return 0, ''
 
     # ----------------------------------------------------------------------- #
@@ -267,7 +268,7 @@ class DataGeneratorWorker(QThread):
             try:
                 # The normalised crops are single-channel; convert('L') is a no-op
                 # for R=G=B and keeps the loader tolerant of RGB input.
-                image_pil = Image.open(img_paths[ip]).convert('L')
+                image_pil = ImageOps.exif_transpose(Image.open(img_paths[ip])).convert('L')
                 image_pil = image_pil.resize((1080, 1080), Image.Resampling.BICUBIC)
                 enc = np.asarray(image_pil, dtype=np.float64) / 255.0
 
@@ -328,7 +329,7 @@ class DataGeneratorWorker(QThread):
                     ], dtype=object)
 
             except Exception as e:
-                print(f"Error processing {ip}: {e}")
+                log.warning(f"Error processing {ip}: {e}")
 
         return global_signature
 
@@ -363,7 +364,7 @@ class DataGeneratorWorker(QThread):
                 continue
 
             try:
-                image_pil = Image.open(img_paths[ip]).convert('L')
+                image_pil = ImageOps.exif_transpose(Image.open(img_paths[ip])).convert('L')
                 image_pil = image_pil.resize((1080, 1080), Image.Resampling.BICUBIC)
                 image = np.array(image_pil, dtype=np.uint8)
 
@@ -409,7 +410,7 @@ class DataGeneratorWorker(QThread):
                         ip, i, contrast, correlation, energy, dissimilarity, homogeneity
                     ], dtype=object)
             except Exception as e:
-                print(f"Error processing GLCM for {ip}: {e}")
+                log.warning(f"Error processing GLCM for {ip}: {e}")
 
         return global_signature
 

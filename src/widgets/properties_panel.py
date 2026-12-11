@@ -3,13 +3,13 @@ Properties panel for selected annotation.
 """
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QFormLayout, QLabel, QComboBox,
-    QLineEdit, QTextEdit, QCheckBox, QDoubleSpinBox, QSpinBox
+    QTextEdit, QDoubleSpinBox, QSpinBox
 )
 from PySide6.QtCore import Qt, Signal
 
 from typing import Optional, List, Union
 from ..models import (
-    PolygonAnnotation, BBoxAnnotation, OBBAnnotation, KeypointAnnotation, AnnotationSource, ClassDefinition,
+    PolygonAnnotation, BBoxAnnotation, OBBAnnotation, KeypointAnnotation, ClassDefinition,
 )
 
 

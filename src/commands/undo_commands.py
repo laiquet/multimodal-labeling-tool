@@ -2,7 +2,7 @@
 Undo/Redo commands using QUndoStack.
 """
 from PySide6.QtGui import QUndoCommand
-from typing import List, Tuple, Optional, Callable
+from typing import Tuple, Optional, Callable
 
 
 class AddVertexCommand(QUndoCommand):
@@ -10,7 +10,7 @@ class AddVertexCommand(QUndoCommand):
     
     def __init__(self, annotation_id: str, vertex_index: int, 
                  point: Tuple[float, float], update_callback: Callable):
-        super().__init__(f"Add vertex to polygon")
+        super().__init__("Add vertex to polygon")
         self.annotation_id = annotation_id
         self.vertex_index = vertex_index
         self.point = point
@@ -31,7 +31,7 @@ class MoveVertexCommand(QUndoCommand):
     def __init__(self, annotation_id: str, vertex_index: int,
                  old_point: Tuple[float, float], new_point: Tuple[float, float],
                  update_callback: Callable):
-        super().__init__(f"Move vertex")
+        super().__init__("Move vertex")
         self.annotation_id = annotation_id
         self.vertex_index = vertex_index
         self.old_point = old_point
@@ -65,7 +65,7 @@ class InsertVertexCommand(QUndoCommand):
     
     def __init__(self, annotation_id: str, edge_index: int,
                  point: Tuple[float, float], update_callback: Callable):
-        super().__init__(f"Insert vertex")
+        super().__init__("Insert vertex")
         self.annotation_id = annotation_id
         self.edge_index = edge_index
         self.point = point
@@ -85,7 +85,7 @@ class DeleteVertexCommand(QUndoCommand):
     
     def __init__(self, annotation_id: str, vertex_index: int,
                  point: Tuple[float, float], update_callback: Callable):
-        super().__init__(f"Delete vertex")
+        super().__init__("Delete vertex")
         self.annotation_id = annotation_id
         self.vertex_index = vertex_index
         self.point = point
@@ -104,7 +104,7 @@ class CreatePolygonCommand(QUndoCommand):
     """Command to create a new polygon."""
     
     def __init__(self, annotation, update_callback: Callable):
-        super().__init__(f"Create polygon")
+        super().__init__("Create polygon")
         self.annotation = annotation
         self.update_callback = update_callback
     
@@ -119,7 +119,7 @@ class DeletePolygonCommand(QUndoCommand):
     """Command to delete a polygon."""
     
     def __init__(self, annotation, update_callback: Callable):
-        super().__init__(f"Delete polygon")
+        super().__init__("Delete polygon")
         self.annotation = annotation
         self.update_callback = update_callback
     
@@ -137,7 +137,7 @@ class ChangeClassCommand(QUndoCommand):
                  old_class: Tuple[int, str, str],  # id, name, color
                  new_class: Tuple[int, str, str],
                  update_callback: Callable):
-        super().__init__(f"Change class")
+        super().__init__("Change class")
         self.annotation_id = annotation_id
         self.old_class = old_class
         self.new_class = new_class
@@ -154,7 +154,7 @@ class CreateBBoxCommand(QUndoCommand):
     """Command to create a bounding box."""
     
     def __init__(self, annotation, update_callback: Callable):
-        super().__init__(f"Create bounding box")
+        super().__init__("Create bounding box")
         self.annotation = annotation
         self.update_callback = update_callback
     
@@ -169,7 +169,7 @@ class DeleteBBoxCommand(QUndoCommand):
     """Command to delete a bounding box."""
     
     def __init__(self, annotation, update_callback: Callable):
-        super().__init__(f"Delete bounding box")
+        super().__init__("Delete bounding box")
         self.annotation = annotation
         self.update_callback = update_callback
     
@@ -214,6 +214,7 @@ class KeypointSchemaCommand(QUndoCommand):
         self.instances = instances
         self.apply_callback = apply_callback
         self._applied = True
+        self.project_wide = True  # A schema belongs to a class, not to one image
 
     def redo(self):
         if self._applied:
@@ -235,7 +236,7 @@ class CreateOBBCommand(QUndoCommand):
     """Command to create an oriented bounding box."""
     
     def __init__(self, annotation, update_callback: Callable):
-        super().__init__(f"Create oriented bounding box")
+        super().__init__("Create oriented bounding box")
         self.annotation = annotation
         self.update_callback = update_callback
     
@@ -250,7 +251,7 @@ class DeleteOBBCommand(QUndoCommand):
     """Command to delete an oriented bounding box."""
     
     def __init__(self, annotation, update_callback: Callable):
-        super().__init__(f"Delete oriented bounding box")
+        super().__init__("Delete oriented bounding box")
         self.annotation = annotation
         self.update_callback = update_callback
     
@@ -265,7 +266,7 @@ class AcceptProposalCommand(QUndoCommand):
     """Command to accept a proposed annotation."""
     
     def __init__(self, annotation, update_callback: Callable):
-        super().__init__(f"Accept proposal")
+        super().__init__("Accept proposal")
         self.annotation = annotation
         self.update_callback = update_callback
     
@@ -280,7 +281,7 @@ class RejectProposalCommand(QUndoCommand):
     """Command to reject (delete) a proposed annotation."""
     
     def __init__(self, annotation, update_callback: Callable):
-        super().__init__(f"Reject proposal")
+        super().__init__("Reject proposal")
         self.annotation = annotation
         self.update_callback = update_callback
     
@@ -295,7 +296,7 @@ class AcceptAllProposalsCommand(QUndoCommand):
     """Command to accept all proposed annotations."""
     
     def __init__(self, annotations: list, update_callback: Callable):
-        super().__init__(f"Accept all proposals")
+        super().__init__("Accept all proposals")
         self.annotations = annotations
         self.update_callback = update_callback
     
@@ -312,7 +313,7 @@ class RejectAllProposalsCommand(QUndoCommand):
     """Command to reject all proposed annotations."""
     
     def __init__(self, annotations: list, update_callback: Callable):
-        super().__init__(f"Reject all proposals")
+        super().__init__("Reject all proposals")
         self.annotations = annotations
         self.update_callback = update_callback
     
@@ -433,3 +434,53 @@ class RotateImageCommand(QUndoCommand):
         entry.width, entry.height = self.before_size
         entry.dirty = True
         self.update_callback("image_rotated", entry, 0)
+
+
+class DeleteClassCommand(QUndoCommand):
+    """
+    Delete a class and every annotation that uses it, across the project.
+    Undo puts the class and the annotations back where they were.
+    """
+
+    def __init__(self, project, class_id: int, apply_callback: Callable):
+        super().__init__("Delete class")
+        self.project_wide = True
+        self.project = project
+        self.class_id = class_id
+        self.apply_callback = apply_callback
+        self.class_index = next(i for i, c in enumerate(project.classes) if c.id == class_id)
+        self.class_def = project.classes[self.class_index]
+        # [(image, [(position, annotation), ...])]
+        self.removed = [
+            (img, [(i, a) for i, a in enumerate(img.annotations) if a.class_id == class_id])
+            for img in project.images
+        ]
+        self.removed = [(img, anns) for img, anns in self.removed if anns]
+
+    @property
+    def num_annotations(self) -> int:
+        return sum(len(anns) for _, anns in self.removed)
+
+    def redo(self):
+        for img, anns in self.removed:
+            gone = {id(a) for _, a in anns}
+            img.annotations = [a for a in img.annotations if id(a) not in gone]
+            img.dirty = True
+        self.project.classes = [c for c in self.project.classes if c.id != self.class_id]
+        self.apply_callback()
+
+    def undo(self):
+        if any(c.id == self.class_id for c in self.project.classes):
+            # A class added since took the id: give the restored class a free one
+            new_id = max(c.id for c in self.project.classes) + 1
+            self.class_def.id = new_id
+            for _, anns in self.removed:
+                for _, ann in anns:
+                    ann.class_id = new_id
+            self.class_id = new_id
+        for img, anns in self.removed:
+            for pos, ann in anns:  # Ascending positions: each insert lands where it was
+                img.annotations.insert(min(pos, len(img.annotations)), ann)
+            img.dirty = True
+        self.project.classes.insert(min(self.class_index, len(self.project.classes)), self.class_def)
+        self.apply_callback()

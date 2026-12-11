@@ -172,9 +172,8 @@ class DatasetManifest:
 def _image_size(entry) -> tuple:
     if entry.width > 0 and entry.height > 0:
         return entry.width, entry.height
-    from PIL import Image
-    with Image.open(entry.path) as im:
-        return im.size
+    from src.io.image_io import image_size
+    return image_size(entry.path)
 
 
 def annotation_to_instance(ann, class_index: int) -> Optional[Instance]:

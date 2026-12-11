@@ -3,12 +3,14 @@ Main window for the Image Annotator application.
 """
 from PySide6.QtWidgets import (
     QMainWindow, QToolBar, QDockWidget, QStatusBar, QFileDialog,
-    QMessageBox, QApplication, QLabel, QWidget, QVBoxLayout, QMenu, QMenuBar,
-    QInputDialog, QProgressDialog
+    QMessageBox, QApplication, QLabel, QInputDialog, QProgressDialog
 )
-from PySide6.QtCore import Qt, Signal, Slot, QTimer, QSettings
-from PySide6.QtGui import QAction, QKeySequence, QIcon, QUndoStack, QCloseEvent, QPixmapCache
+from PySide6.QtCore import Qt, Slot, QTimer, QSettings, QStandardPaths
+from PySide6.QtGui import QAction, QKeySequence, QCloseEvent, QPixmapCache
 
+import hashlib
+import logging
+import os
 from dataclasses import fields
 from pathlib import Path
 from typing import Optional
@@ -31,6 +33,7 @@ from .models import (
     ClassDefinition, KeypointAnnotation, Keypoint,
 )
 from .io import ProjectIO, YOLOExporter, COCOExporter, SAM2Exporter
+from .io.project_io import ProjectLoadError
 from .io.dataset_split import (
     SplitSettings, DEFAULT_RATIOS, export_split, existing_dataset_dirs, ExportCancelled,
 )
@@ -42,12 +45,12 @@ from .sam import SamService, SamInferenceManager, SamSettings
 from .sam import Sam3TextService, Sam3TextSettings, Sam3TextInferenceManager
 from .yolo import YoloService, YoloSettings, YoloInferenceManager
 from .commands import (
-    CreatePolygonCommand, DeletePolygonCommand, CreateBBoxCommand,
-    CreateOBBCommand, DeleteOBBCommand,
-    AcceptProposalCommand, RejectProposalCommand,
-    AcceptAllProposalsCommand, RejectAllProposalsCommand,
-    RotateImageCommand,
+    CreatePolygonCommand, CreateBBoxCommand,
+    CreateOBBCommand, AcceptAllProposalsCommand, RejectAllProposalsCommand,
+    RotateImageCommand, DeleteClassCommand, ImageUndoStack,
 )
+
+log = logging.getLogger(__name__)
 
 
 class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
@@ -66,7 +69,11 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
         self._selected_annotation_id: Optional[str] = None
         self._project_file_path: str = ""
         self._current_tool: Optional[BaseTool] = None
-        self._undo_stack = QUndoStack(self)
+        # Remembers the image of every command so undo/redo never edits the wrong image
+        self._undo_stack = ImageUndoStack(
+            lambda: self._project.current_image if self._project else None, self)
+        self._saved_fingerprint: Optional[str] = None  # Project content as last saved/loaded
+        self._autosave_file = ""
         self._settings = QSettings("ImageAnnotator", "ImageAnnotator")
         
         # SAM service
@@ -222,13 +229,23 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
         edit_menu = menubar.addMenu("&Edit")
         self._edit_menu = edit_menu
 
-        undo_action = self._undo_stack.createUndoAction(self, "Undo")
+        # Own actions instead of createUndoAction(): they first switch to the
+        # image the change was made on (see ImageUndoStack)
+        undo_action = edit_menu.addAction("Undo")
         undo_action.setShortcut(QKeySequence.Undo)
-        edit_menu.addAction(undo_action)
-        
-        redo_action = self._undo_stack.createRedoAction(self, "Redo")
+        undo_action.setEnabled(False)
+        undo_action.triggered.connect(self._undo)
+        self._undo_stack.canUndoChanged.connect(undo_action.setEnabled)
+        self._undo_stack.undoTextChanged.connect(
+            lambda text: undo_action.setText(f"Undo {text}" if text else "Undo"))
+
+        redo_action = edit_menu.addAction("Redo")
         redo_action.setShortcuts([QKeySequence.Redo, QKeySequence("Ctrl+Y")])
-        edit_menu.addAction(redo_action)
+        redo_action.setEnabled(False)
+        redo_action.triggered.connect(self._redo)
+        self._undo_stack.canRedoChanged.connect(redo_action.setEnabled)
+        self._undo_stack.redoTextChanged.connect(
+            lambda text: redo_action.setText(f"Redo {text}" if text else "Redo"))
         
         edit_menu.addSeparator()
         
@@ -239,6 +256,10 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
         delete_all_action = edit_menu.addAction("Delete All Annotations")
         delete_all_action.setShortcut("Ctrl+Shift+Delete")
         delete_all_action.triggered.connect(self._delete_all_annotations)
+
+        edit_menu.addSeparator()
+        remove_unused_action = edit_menu.addAction("Remove Unused Classes...")
+        remove_unused_action.triggered.connect(self._remove_unused_classes)
         
         # View menu (dock panel toggles are added in _setup_dock_widgets)
         view_menu = menubar.addMenu("&View")
@@ -548,15 +569,17 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
             if state:
                 self.restoreState(state)
         except Exception as e:
-            print(f"[Warning] Failed to restore window state: {e}")
+            log.warning("Failed to restore window state: %s", e)
         
         # Restore last project - wrap in try/except to prevent crash on corrupted data
         try:
             last_project = self._settings.value("lastProject")
-            if last_project and Path(last_project).exists():
+            if last_project and Path(last_project).is_file():
+                self._load_project_from_file(last_project)
+            elif last_project and Path(last_project).is_dir():  # Older versions stored the folder
                 self._load_project_from_path(last_project)
         except Exception as e:
-            print(f"[Warning] Failed to restore last project: {e}")
+            log.warning("Failed to restore last project: %s", e)
             # Clear the corrupted setting
             self._settings.remove("lastProject")
     
@@ -565,8 +588,8 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
         self._settings.setValue("geometry", self.saveGeometry())
         self._settings.setValue("windowState", self.saveState())
         
-        if self._project and self._project.root_path:
-            self._settings.setValue("lastProject", self._project.root_path)
+        if self._project and self._project_file_path:
+            self._settings.setValue("lastProject", self._project_file_path)
     
     # Tool handling
     def _set_tool(self, tool_type: ToolType):
@@ -593,20 +616,52 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
             self._keypoint_dock.raise_()
     
     # Project handling
+    def _set_project(self, project: Project, file_path: str = "", saved: bool = True):
+        """
+        Make `project` the open project. saved=False when its content is not on
+        disk yet (e.g. recovered from an autosave), so closing asks to save.
+        """
+        if self._current_tool:
+            self._current_tool.cancel()
+        self._autosave_timer.stop()
+        self._undo_stack.clear()  # Commands refer to the old project's images
+        self._project = project
+        self._project_file_path = file_path
+        self._selected_annotation_id = None
+        self._autosave_file = self._autosave_path()
+        self._saved_fingerprint = ProjectIO.fingerprint(project) if saved else None
+        if project.images:
+            self._load_current_image()
+        else:
+            self._scene.clear_all()
+            self._annotation_panel.set_annotations([])
+        self._properties_panel.set_annotation(None)
+        self._update_ui()
+        self._update_save_state(clean=saved)
+        self._start_autosave()
+        if project.load_warnings:
+            self._show_load_warnings(project.load_warnings)
+
+    def _show_load_warnings(self, warnings: list):
+        shown = warnings[:15]
+        more = len(warnings) - len(shown)
+        text = "\n\n".join(shown) + (f"\n\n... and {more} more (see the log)" if more else "")
+        for w in warnings:
+            log.warning("Project load: %s", w)
+        QMessageBox.warning(self, "Project loaded with warnings", text)
+
     def _new_project(self):
         """Create a new project."""
         if self._project and not self._confirm_discard():
             return
         
-        from PySide6.QtWidgets import QInputDialog
         name, ok = QInputDialog.getText(
             self, "New Project", "Project name:", text="Untitled Project"
         )
         if not ok:
             return
         
-        self._project = Project(name=name.strip() or "Untitled Project")
-        self._update_ui()
+        self._set_project(Project(name=name.strip() or "Untitled Project"))
     
     def _open_project(self):
         """Open an existing project."""
@@ -629,134 +684,202 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
         path = QFileDialog.getExistingDirectory(
             self, "Open Image Folder"
         )
-        if path:
-            self._project = Project(name=Path(path).name, root_path=path)
-            self._project_file_path = ""
-            image_paths = ProjectIO.scan_images(path)
-            
-            for img_path in image_paths:
-                self._project.images.append(ImageEntry(path=img_path))
-            
-            if self._project.images:
-                self._load_current_image()
-            
-            self._update_ui()
+        if not path:
+            return
+        project = Project(name=Path(path).name, root_path=path)
+        for img_path in ProjectIO.scan_images(path):
+            project.images.append(ImageEntry(path=img_path))
+
+        # Unsaved work on this folder from a session that ended without saving?
+        autosave = self._folder_autosave_path(path)
+        if os.path.exists(autosave):
+            reply = QMessageBox.question(
+                self, "Recover Unsaved Work",
+                "This folder has unsaved work from an earlier session (autosave).\n\n"
+                "Recover it? (No discards it.)",
+                QMessageBox.Yes | QMessageBox.No)
+            if reply == QMessageBox.Yes:
+                recovered = self._load_autosave(autosave)
+                if recovered is not None:
+                    recovered.root_path = path
+                    self._set_project(recovered, "", saved=False)
+                    return
+            else:
+                ProjectIO.remove_file(autosave)
+        self._set_project(project)
     
+    def _load_autosave(self, autosave: str) -> Optional[Project]:
+        try:
+            return ProjectIO.load(autosave)
+        except ProjectLoadError as e:
+            QMessageBox.warning(self, "Recover Unsaved Work", f"The autosave could not be read:\n{e}")
+            return None
+
     def _load_project_from_file(self, file_path: str):
-        """Load project from a .json file path."""
-        project = ProjectIO.load_from_file(file_path)
-        
-        if project:
-            self._project = project
-            self._project_file_path = file_path
-            if self._project.images:
-                self._load_current_image()
-            self._update_ui()
-            self._start_autosave()
-            self._remember_recent(file_path)
-        else:
-            QMessageBox.warning(
-                self, "Error",
-                f"Could not load project from:\n{file_path}"
-            )
+        """Load project from a .json file path, offering to recover a newer autosave."""
+        autosave = ProjectIO.autosave_path(file_path)
+        if os.path.exists(autosave):
+            newer = (not os.path.exists(file_path)
+                     or os.path.getmtime(autosave) > os.path.getmtime(file_path))
+            if newer:
+                reply = QMessageBox.question(
+                    self, "Recover Unsaved Work",
+                    f"There are unsaved changes to {Path(file_path).name} from an earlier session "
+                    f"(autosave).\n\nRecover them? (No opens the last saved version and discards them.)",
+                    QMessageBox.Yes | QMessageBox.No)
+                if reply == QMessageBox.Yes:
+                    recovered = self._load_autosave(autosave)
+                    if recovered is not None:
+                        recovered.root_path = str(Path(file_path).parent)
+                        self._set_project(recovered, file_path, saved=False)
+                        self._remember_recent(file_path)
+                        return
+            ProjectIO.remove_file(autosave)  # Older than the saved file, or declined
+
+        try:
+            project = ProjectIO.load(file_path)
+        except ProjectLoadError as e:
+            QMessageBox.warning(self, "Error", f"Could not load project from:\n{file_path}\n\n{e}")
+            return
+        # A converted (migrated) project differs from the file until it is saved
+        self._set_project(project, file_path, saved=not project.migrated)
+        self._remember_recent(file_path)
     
     def _load_project_from_path(self, path: str):
-        """Load project from path (directory-based, for backwards compatibility)."""
-        # Check for crash recovery
-        if ProjectIO.has_autosave(path):
-            reply = QMessageBox.question(
-                self, "Recovery",
-                "An autosave was found. Recover unsaved changes?",
-                QMessageBox.Yes | QMessageBox.No
-            )
-            if reply == QMessageBox.Yes:
-                self._project = ProjectIO.recover_autosave(path)
-            else:
-                self._project = ProjectIO.load_project(path)
-                ProjectIO.clear_autosave(path)
-        else:
-            self._project = ProjectIO.load_project(path)
-        
-        if self._project:
-            self._project_file_path = str(Path(path) / "project.json")
-            if self._project.images:
-                self._load_current_image()
-            self._update_ui()
-            self._start_autosave()
+        """Load project.json from a folder (older settings stored the folder)."""
+        project_file = Path(path) / ProjectIO.PROJECT_FILE
+        if project_file.exists() or Path(ProjectIO.autosave_path(str(project_file))).exists():
+            self._load_project_from_file(str(project_file))
     
-    def _save_project(self):
-        """Save the current project."""
+    def _save_project(self) -> bool:
+        """Save the current project. Returns True when it was saved."""
         if not self._project:
-            return
-        
-        # If we already have a file path, save directly
-        if hasattr(self, '_project_file_path') and self._project_file_path:
-            if ProjectIO.save_to_file(self._project, self._project_file_path):
-                self._update_save_state(clean=True)
-                self._update_status("Project saved")
-                self._update_title()
-                self._remember_recent(self._project_file_path)
-            return
-        
-        # Otherwise prompt for location
-        self._save_project_as()
+            return False
+        if self._project_file_path:
+            return self._write_project(self._project_file_path)
+        return self._save_project_as()
     
-    def _save_project_as(self):
-        """Save the project to a new location."""
+    def _save_project_as(self) -> bool:
+        """Save the project to a new location. Returns True when it was saved."""
         if not self._project:
-            return
+            return False
         
         default_name = f"{self._project.name}.json"
+        if self._project.root_path:
+            default_name = str(Path(self._project.root_path) / default_name)
         file_path, _ = QFileDialog.getSaveFileName(
             self, "Save Project",
             default_name,
             "Project Files (*.json)"
         )
         if not file_path:
-            return
+            return False
         
-        # Update project name from chosen filename
+        old = (self._project.name, self._project.root_path, self._project_file_path)
         self._project.name = Path(file_path).stem
         self._project.root_path = str(Path(file_path).parent)
         self._project_file_path = file_path
-        
-        if ProjectIO.save_to_file(self._project, file_path):
-            self._update_save_state(clean=True)
-            self._update_status("Project saved")
-            self._update_title()
-            self._remember_recent(file_path)
-    
-    def _autosave(self):
-        """Autosave project."""
+        if not self._write_project(file_path):
+            self._project.name, self._project.root_path, self._project_file_path = old
+            return False
+        return True
+
+    def _write_project(self, file_path: str) -> bool:
+        try:
+            ProjectIO.save(self._project, file_path)
+        except Exception as e:
+            log.exception("Saving %s failed", file_path)
+            QMessageBox.critical(self, "Save Failed",
+                                 f"The project could not be saved to:\n{file_path}\n\n{e}\n\n"
+                                 "Your work is still open: try another location (File → Save Work As).")
+            return False
+        self._saved_fingerprint = ProjectIO.fingerprint(self._project)
+        # The saved file is now newer than any recovery copy
+        ProjectIO.remove_file(self._autosave_file)
+        self._autosave_file = self._autosave_path()
+        ProjectIO.remove_file(self._autosave_file)
+        self._update_save_state(clean=True)
+        self._update_status("Project saved")
+        self._update_title()
+        self._remember_recent(file_path)
+        return True
+
+    def _has_unsaved_changes(self) -> bool:
+        if not self._project:
+            return False
+        if self._saved_fingerprint is None:
+            return True
+        return ProjectIO.fingerprint(self._project) != self._saved_fingerprint
+
+    @staticmethod
+    def _folder_autosave_path(folder: str) -> str:
+        """Recovery file for an image folder that was never saved as a project."""
+        base = QStandardPaths.writableLocation(QStandardPaths.AppDataLocation) or str(Path.home())
+        key = hashlib.sha1(os.path.normcase(os.path.abspath(folder)).encode("utf-8")).hexdigest()[:16]
+        return str(Path(base) / "autosave" / f"{key}.json{ProjectIO.AUTOSAVE_SUFFIX}")
+
+    def _autosave_path(self) -> str:
+        if self._project_file_path:
+            return ProjectIO.autosave_path(self._project_file_path)
         if self._project and self._project.root_path:
-            ProjectIO.autosave_project(self._project)
+            return self._folder_autosave_path(self._project.root_path)
+        return ""
+
+    def _autosave(self):
+        """Write a recovery copy when there is unsaved work."""
+        if not self._project or not self._autosave_file or not self._has_unsaved_changes():
+            return
+        try:
+            ProjectIO.write_autosave(self._project, self._autosave_file)
+        except Exception as e:
+            log.warning("Autosave to %s failed: %s", self._autosave_file, e)
+            self._update_status(f"Autosave failed: {e}")
     
     def _start_autosave(self):
         """Start autosave timer."""
         if self._project and self._project.autosave_enabled:
-            self._autosave_timer.start(self._project.autosave_interval * 1000)
+            self._autosave_timer.start(max(5, int(self._project.autosave_interval)) * 1000)
     
     def _confirm_discard(self) -> bool:
-        """Confirm discarding unsaved changes."""
-        if not self._project:
-            return True
-        
-        has_changes = any(img.dirty for img in self._project.images)
-        if not has_changes:
+        """Ask about unsaved changes. True = go ahead (saved or discarded), False = cancel."""
+        if not self._has_unsaved_changes():
             return True
         
         reply = QMessageBox.question(
             self, "Unsaved Changes",
-            "You have unsaved changes. Discard them?",
+            "You have unsaved changes. Save them before continuing?",
             QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel
         )
         
         if reply == QMessageBox.Save:
-            self._save_project()
-            return True
-        elif reply == QMessageBox.Discard:
+            return self._save_project()  # Cancelled or failed save: stay
+        if reply == QMessageBox.Discard:
+            ProjectIO.remove_file(self._autosave_file)
             return True
         return False
+
+    # Undo / redo on the image the change was made on
+    def _switch_to_command_image(self, image) -> bool:
+        """Show `image` before undoing/redoing its command. False if it is gone."""
+        if image is None or not self._project or image is self._project.current_image:
+            return True
+        index = next((i for i, img in enumerate(self._project.images) if img is image), None)
+        if index is None:
+            self._update_status("That change belongs to an image that is no longer in the project")
+            return False
+        if self._current_tool:
+            self._current_tool.cancel()  # Don't commit pending tool work onto the old image
+        self._project.go_to_image(index)
+        self._load_current_image()
+        return True
+
+    def _undo(self):
+        if self._switch_to_command_image(self._undo_stack.image_for_undo()):
+            self._undo_stack.undo()
+
+    def _redo(self):
+        if self._switch_to_command_image(self._undo_stack.image_for_redo()):
+            self._undo_stack.redo()
     
     # Image navigation
     def _load_current_image(self):
@@ -784,17 +907,22 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
             # Load annotations
             self._scene.clear_annotations()
             for ann in image.annotations:
-                if isinstance(ann, PolygonAnnotation):
-                    self._scene.add_polygon(ann)
-                elif isinstance(ann, OBBAnnotation):
-                    self._scene.add_obb(ann)
-                else:
-                    self._scene.add_bbox(ann)
+                self._scene_add(ann)
             
             self._canvas.fit_in_view()
             self._update_image_label()
             self._annotation_panel.set_annotations(image.annotations)
             self._on_image_loaded_features()
+        else:
+            # Never leave the previous image (and its shapes) on screen
+            reason = "file not found" if not os.path.exists(image.path) else "cannot be decoded"
+            log.warning("Could not load image %s (%s)", image.path, reason)
+            self._scene.show_unavailable_image(image.path, reason)
+            self._canvas.fit_in_view()
+            self._update_image_label()
+            self._annotation_panel.set_annotations(image.annotations)
+            self._on_image_loaded_features()
+            self._update_status(f"Could not load {image.filename}: {reason}")
     
     def _next_image(self):
         """Go to next image."""
@@ -949,13 +1077,9 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
     # Annotation handling
     def _on_polygon_created(self, annotation: PolygonAnnotation):
         """Handle new polygon from tool."""
-        print(f"[MainWindow] _on_polygon_created called with annotation id={annotation.id}")
         if not self._project or not self._project.current_image:
-            print("[MainWindow] No project/image, returning")
             return
         
-        # Use undo command
-        print(f"[MainWindow] Pushing CreatePolygonCommand")
         cmd = CreatePolygonCommand(annotation, self._handle_command)
         self._undo_stack.push(cmd)
     
@@ -977,7 +1101,6 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
     
     def _handle_command(self, action: str, *args):
         """Handle undo/redo command callbacks."""
-        print(f"[MainWindow] _handle_command called: action={action}")
         if not self._project or not self._project.current_image:
             return
         
@@ -985,7 +1108,6 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
         
         if action == "create_polygon":
             annotation = args[0]
-            print(f"[MainWindow] Adding polygon {annotation.id} to image and scene")
             image.add_annotation(annotation)
             self._scene.add_polygon(annotation)
         
@@ -1014,16 +1136,11 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
             image.remove_annotation(ann_id)
             self._scene.remove_obb(ann_id)
         
-        print(f"[MainWindow] Updating annotation panel with {len(image.annotations)} annotations")
         self._annotation_panel.set_annotations(image.annotations)
         self._update_save_state(clean=False)
-        
-        # After deletion, clean up orphaned classes
-        if action.startswith("delete_"):
-            self._cleanup_orphaned_classes()
     
-    def _cleanup_orphaned_classes(self):
-        """Remove classes that no longer have any annotations using them."""
+    def _remove_unused_classes(self):
+        """Edit → Remove Unused Classes: drop classes no annotation uses (asks first)."""
         if not self._project:
             return
         
@@ -1036,17 +1153,21 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
         # Find orphaned classes (a class with a keypoint schema is kept: the schema is work too)
         orphaned = [c for c in self._project.classes
                     if c.id not in used_class_ids and c.keypoints is None]
-        used_class_ids |= {c.id for c in self._project.classes if c.keypoints is not None}
         if not orphaned:
+            QMessageBox.information(self, "Remove Unused Classes", "Every class is in use.")
             return
-        
-        # Remove orphaned classes
-        self._project.classes = [c for c in self._project.classes if c.id in used_class_ids]
-        self._class_panel.set_classes(self._project.classes)
-        self._properties_panel.set_classes(self._project.classes)
-        
+        names = ", ".join(c.name for c in orphaned)
+        reply = QMessageBox.question(
+            self, "Remove Unused Classes",
+            f"Remove {len(orphaned)} class(es) that no annotation uses?\n\n{names}\n\n"
+            "(Classes with a keypoint schema are kept. Can be undone.)",
+            QMessageBox.Yes | QMessageBox.No)
+        if reply != QMessageBox.Yes:
+            return
+        self._undo_stack.beginMacro("Remove unused classes")
         for c in orphaned:
-            print(f"[MainWindow] Removed orphaned class: [{c.id}] {c.name}")
+            self._undo_stack.push(DeleteClassCommand(self._project, c.id, self._after_class_deleted))
+        self._undo_stack.endMacro()
     
     def _on_annotation_selected(self, ann_id: str):
         """Handle annotation selection from scene (scene already updated visuals)."""
@@ -1090,12 +1211,7 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
         if self._project and self._project.current_image:
             ann = self._project.current_image.get_annotation(ann_id)
             if ann:
-                if isinstance(ann, PolygonAnnotation):
-                    self._scene.update_polygon(ann)
-                elif isinstance(ann, OBBAnnotation):
-                    self._scene.update_obb(ann)
-                else:
-                    self._scene.update_bbox(ann)
+                self._scene_update(ann)
     
     def _on_vertex_moved(self, ann_id: str, vertex_idx: int, x: float, y: float):
         """Handle vertex move from canvas."""
@@ -1178,7 +1294,7 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
             self._update_save_state(clean=False)
             self._shape_edited(ann)
             self._record_geometry_edit(ann, before, "Add vertex")
-            print(f"[MainWindow] Added vertex at index {insert_idx}")
+            log.debug(f"[MainWindow] Added vertex at index {insert_idx}")
     
     def _on_vertex_removed(self, ann_id: str, vertex_idx: int):
         """Handle removing a vertex from polygon."""
@@ -1206,7 +1322,7 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
                 self._update_save_state(clean=False)
                 self._shape_edited(ann)
                 self._record_geometry_edit(ann, before, "Remove vertex")
-                print(f"[MainWindow] Removed vertex at index {vertex_idx}")
+                log.debug(f"[MainWindow] Removed vertex at index {vertex_idx}")
     
     def _delete_selected(self):
         """Delete selected annotation."""
@@ -1224,15 +1340,7 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
         if not ann:
             return
         
-        if isinstance(ann, PolygonAnnotation):
-            cmd = DeletePolygonCommand(ann, self._handle_command)
-        elif isinstance(ann, OBBAnnotation):
-            cmd = DeleteOBBCommand(ann, self._handle_command)
-        else:
-            from .commands import DeleteBBoxCommand
-            cmd = DeleteBBoxCommand(ann, self._handle_command)
-        
-        self._undo_stack.push(cmd)
+        self._undo_stack.push(self._delete_command(ann))
     
     def _delete_all_annotations(self):
         """Delete all annotations on current image."""
@@ -1255,14 +1363,7 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
         # Delete each annotation (with undo support)
         self._undo_stack.beginMacro("Delete all annotations")
         for ann in annotations:
-            if isinstance(ann, PolygonAnnotation):
-                cmd = DeletePolygonCommand(ann, self._handle_command)
-            elif isinstance(ann, OBBAnnotation):
-                cmd = DeleteOBBCommand(ann, self._handle_command)
-            else:
-                from .commands import DeleteBBoxCommand
-                cmd = DeleteBBoxCommand(ann, self._handle_command)
-            self._undo_stack.push(cmd)
+            self._undo_stack.push(self._delete_command(ann))
         self._undo_stack.endMacro()
     
     def _on_class_selected(self, class_id: int, name: str, color: str):
@@ -1288,12 +1389,7 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
                 ann.touch()
                 
                 # Update scene visual
-                if isinstance(ann, OBBAnnotation):
-                    self._scene.update_obb(ann)
-                elif isinstance(ann, PolygonAnnotation):
-                    self._scene.update_polygon(ann)
-                elif isinstance(ann, BBoxAnnotation):
-                    self._scene.update_bbox(ann)
+                self._scene_update(ann)
                 
                 # Refresh panels
                 self._annotation_panel.set_annotations(self._project.current_image.annotations)
@@ -1320,56 +1416,39 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
                 self._project.classes.append(class_def)
             self._properties_panel.set_classes(self._project.classes)
             self._update_save_state(clean=False)
-            print(f"[MainWindow] Class added: {class_def.name}")
+            log.debug(f"[MainWindow] Class added: {class_def.name}")
     
     def _on_class_removed(self, class_id: int):
-        """Handle class removed — delete all annotations using this class."""
-        if not self._project:
+        """Handle class removed: delete the class and its annotations (undoable)."""
+        if not self._project or self._project.get_class_by_id(class_id) is None:
             return
-        
-        # Count affected annotations
-        affected_count = 0
-        for img in self._project.images:
-            for ann in img.annotations:
-                if ann.class_id == class_id:
-                    affected_count += 1
-        
-        if affected_count > 0:
+        cmd = DeleteClassCommand(self._project, class_id, self._after_class_deleted)
+        if cmd.num_annotations:
             reply = QMessageBox.question(
                 self, "Delete Class",
-                f"{affected_count} annotation(s) use this class.\n"
-                f"Delete the class and all its annotations?",
+                f"{cmd.num_annotations} annotation(s) in {len(cmd.removed)} image(s) use this class.\n"
+                f"Delete the class and all its annotations? (Edit → Undo brings them back.)",
                 QMessageBox.Yes | QMessageBox.No
             )
             if reply != QMessageBox.Yes:
                 # User cancelled — restore the class panel
                 self._class_panel.set_classes(self._project.classes)
                 return
-            
-            # Remove annotations using this class from all images
-            for img in self._project.images:
-                img.annotations = [a for a in img.annotations if a.class_id != class_id]
-            
-            # Remove from canvas for current image
-            if self._project.current_image:
-                self._scene.clear_annotations()
-                for ann in self._project.current_image.annotations:
-                    if isinstance(ann, OBBAnnotation):
-                        self._scene.add_obb(ann)
-                    elif isinstance(ann, PolygonAnnotation):
-                        self._scene.add_polygon(ann)
-                    elif isinstance(ann, BBoxAnnotation):
-                        self._scene.add_bbox(ann)
-                self._annotation_panel.set_annotations(self._project.current_image.annotations)
-        
-        # Clear selection if it was on this class
+        self._undo_stack.push(cmd)
+
+    def _after_class_deleted(self):
+        """Refresh everything after a class was deleted or the deletion undone."""
         self._selected_annotation_id = None
-        
-        self._project.classes = [c for c in self._project.classes if c.id != class_id]
+        self._class_panel.set_classes(self._project.classes)
         self._properties_panel.set_classes(self._project.classes)
         self._properties_panel.set_annotation(None)
+        image = self._project.current_image
+        if image:
+            self._scene.clear_annotations()
+            for ann in image.annotations:
+                self._scene_add(ann)
+            self._annotation_panel.set_annotations(image.annotations)
         self._update_save_state(clean=False)
-        print(f"[MainWindow] Class removed: id={class_id}, deleted {affected_count} annotation(s)")
     
     def _on_class_modified(self, class_def):
         """Handle class modified."""
@@ -1394,16 +1473,11 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
                 # Refresh scene visuals for current image
                 for ann in self._project.current_image.annotations:
                     if ann.class_id == class_def.id:
-                        if isinstance(ann, OBBAnnotation):
-                            self._scene.update_obb(ann)
-                        elif isinstance(ann, PolygonAnnotation):
-                            self._scene.update_polygon(ann)
-                        elif isinstance(ann, BBoxAnnotation):
-                            self._scene.update_bbox(ann)
+                        self._scene_update(ann)
             
             self._properties_panel.set_classes(self._project.classes)
             self._update_save_state(clean=False)
-            print(f"[MainWindow] Class modified: {class_def.name}")
+            log.debug(f"[MainWindow] Class modified: {class_def.name}")
     
     # Export
     def _export_yolo_detection(self):
@@ -1604,11 +1678,7 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
                 ann.class_name = project_class.name
             
             image.add_annotation(ann)
-            
-            if isinstance(ann, PolygonAnnotation):
-                self._scene.add_polygon(ann)
-            else:
-                self._scene.add_bbox(ann)
+            self._scene_add(ann)
         
         self._annotation_panel.set_annotations(image.annotations)
         self._update_save_state(clean=False)
@@ -2050,7 +2120,6 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
             return
         
         # Create annotations from polygons
-        image = self._project.current_image
         annotations_created = 0
         
         # Get current class from class panel
@@ -2322,7 +2391,7 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
         self._class_panel.set_classes(self._project.classes)
         self._properties_panel.set_classes(self._project.classes)
         
-        print(f"[YOLO] Auto-created class: id={new_id}, name='{label_str}' "
+        log.info(f"[YOLO] Auto-created class: id={new_id}, name='{label_str}' "
               f"(model class: {model_class_id} '{model_class_name}')")
         
         return (new_id, label_str, new_class.color)

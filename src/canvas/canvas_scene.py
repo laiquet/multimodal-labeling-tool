@@ -3,12 +3,25 @@ QGraphicsScene for the annotation canvas.
 """
 from PySide6.QtWidgets import QGraphicsScene
 from PySide6.QtCore import Qt, Signal, QPointF, QPoint
-from PySide6.QtGui import QPixmap, QImage, QColor, QTransform
+from PySide6.QtGui import QPixmap, QImage, QImageReader, QColor, QTransform, QFont
 
 from typing import Callable, Dict, Optional, List, Tuple
 
 from .items import PolygonItem, VertexHandle, BBoxItem, OBBItem, KeypointItem, KeypointDot
 from ..models import PolygonAnnotation, BBoxAnnotation, OBBAnnotation, KeypointAnnotation
+
+
+def load_oriented_pixmap(path: str) -> QPixmap:
+    """
+    Load an image the way it is meant to be displayed: with its EXIF
+    orientation applied, like OpenCV, SAM and Ultralytics read it. (A plain
+    QPixmap(path) ignores the tag, so phone photos would come out turned.)
+    Null pixmap on failure.
+    """
+    reader = QImageReader(path)
+    reader.setAutoTransform(True)
+    image = reader.read()
+    return QPixmap.fromImage(image) if not image.isNull() else QPixmap()
 
 
 class CanvasScene(QGraphicsScene):
@@ -55,8 +68,8 @@ class CanvasScene(QGraphicsScene):
         self._schema_provider = provider
     
     def load_image(self, image_path: str) -> bool:
-        """Load and display an image."""
-        pixmap = QPixmap(image_path)
+        """Load and display an image (EXIF orientation applied)."""
+        pixmap = load_oriented_pixmap(image_path)
         if pixmap.isNull():
             return False
         
@@ -70,6 +83,16 @@ class CanvasScene(QGraphicsScene):
         self.setSceneRect(0, 0, self._image_width, self._image_height)
         return True
     
+    def show_unavailable_image(self, image_path: str, reason: str):
+        """Replace everything with a message: the image could not be loaded."""
+        self.clear_all()
+        self._image_width = self._image_height = 0
+        text = self.addText(f"Image not available ({reason}):\n{image_path}\n\n"
+                            "Its annotations are kept but not shown.", QFont("Segoe UI", 12))
+        text.setDefaultTextColor(QColor("#E0E0E0"))
+        rect = text.boundingRect()
+        self.setSceneRect(rect.adjusted(-40, -40, 40, 40))
+
     def load_image_from_array(self, image_array, width: int, height: int):
         """Load image from numpy array (for SAM integration)."""
         # Assumes RGB format
