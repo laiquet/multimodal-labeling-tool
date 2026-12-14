@@ -138,17 +138,18 @@ class SelectTool(BaseTool):
             return None
         
         polygon_item = self._scene._polygon_items[self._selected_id]
-        points = polygon_item._points
+        points = getattr(polygon_item, "_points", None)
         
-        if len(points) < 2:
-            return None
+        if not points or len(points) < 2:
+            return None  # Points have no edges
         
         # Find nearest edge
         min_dist = float('inf')
         best_edge = None
         best_point = None
         
-        for i in range(len(points)):
+        closed = getattr(polygon_item, "_closed", True)
+        for i in range(len(points) if closed else len(points) - 1):
             p1 = points[i]
             p2 = points[(i + 1) % len(points)]
             

@@ -22,7 +22,10 @@ from typing import List, Optional, Tuple
 import cv2
 import numpy as np
 
-from ..models import Annotation, PolygonAnnotation, BBoxAnnotation, OBBAnnotation, KeypointAnnotation, Keypoint
+from ..models import (
+    Annotation, PolygonAnnotation, BBoxAnnotation, OBBAnnotation, KeypointAnnotation, Keypoint,
+    PolylineAnnotation, PointAnnotation,
+)
 
 
 class RotationMode(Enum):
@@ -305,6 +308,29 @@ def transform_annotation(ann: Annotation, matrix: np.ndarray,
             pts = _clip_polygon(pts, new_w, new_h)
             if len(pts) < 3 or _polygon_area(pts) < MIN_ANNOTATION_AREA:
                 return None
+        new_ann.points = pts
+        holes = []
+        for hole in ann.holes:
+            moved = _apply(matrix, hole)
+            if not _inside(moved, new_w, new_h):
+                moved = _clip_polygon(moved, new_w, new_h)
+            if len(moved) >= 3 and _polygon_area(moved) > 0:
+                holes.append(moved)
+        new_ann.holes = holes
+        return new_ann
+
+    if isinstance(ann, PointAnnotation):
+        (x, y), = _apply(matrix, [(ann.x, ann.y)])
+        if not (0 <= x <= new_w and 0 <= y <= new_h):
+            return None
+        new_ann.x, new_ann.y = x, y
+        return new_ann
+
+    if isinstance(ann, PolylineAnnotation):
+        moved = _apply(matrix, ann.points)
+        pts = [(min(max(x, 0.0), float(new_w)), min(max(y, 0.0), float(new_h))) for x, y in moved]
+        if not any(0 <= x <= new_w and 0 <= y <= new_h for x, y in moved):
+            return None  # Approximate: a line crossing the image without a vertex inside is dropped
         new_ann.points = pts
         return new_ann
 

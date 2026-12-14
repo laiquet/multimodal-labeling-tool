@@ -196,9 +196,19 @@ def to_bgr8(image: np.ndarray) -> np.ndarray:
 
 def _outline(ann) -> Optional[np.ndarray]:
     points = ann.outline()
-    if len(points) < 3:
+    minimum = 1 if _kind(ann) == "point" else 2 if _kind(ann) == "polyline" else 3
+    if len(points) < minimum:
         return None
     return np.round(np.array(points, dtype=np.float64)).astype(np.int32)
+
+
+def _kind(ann) -> str:
+    return annotation_type(ann)
+
+
+def _holes(ann) -> List[np.ndarray]:
+    return [np.round(np.array(h, dtype=np.float64)).astype(np.int32)
+            for h in getattr(ann, "holes", []) if len(h) >= 3]
 
 
 def render(image: np.ndarray, annotations, style: PlotStyle = PlotStyle(),
@@ -227,12 +237,27 @@ def render(image: np.ndarray, annotations, style: PlotStyle = PlotStyle(),
 
     if style.fill_opacity > 0 and shapes:
         overlay = canvas.copy()
-        for _, pts, bgr in shapes:
-            cv2.fillPoly(overlay, [pts], bgr, lineType=cv2.LINE_AA)
+        for ann, pts, bgr in shapes:
+            if _kind(ann) in ("polyline", "point"):
+                continue
+            mask = np.zeros(canvas.shape[:2], dtype=np.uint8)
+            cv2.fillPoly(mask, [pts], 1, lineType=cv2.LINE_8)
+            for hole in _holes(ann):
+                cv2.fillPoly(mask, [hole], 0, lineType=cv2.LINE_8)
+            overlay[mask > 0] = bgr
         cv2.addWeighted(overlay, style.fill_opacity, canvas, 1 - style.fill_opacity, 0, dst=canvas)
 
-    for _, pts, bgr in shapes:
-        cv2.polylines(canvas, [pts], True, bgr, thickness, lineType=cv2.LINE_AA)
+    for ann, pts, bgr in shapes:
+        kind = _kind(ann)
+        if kind == "point":
+            x, y = int(pts[0][0]), int(pts[0][1])
+            radius = max(3, thickness * 3)
+            cv2.circle(canvas, (x, y), radius, bgr, thickness, lineType=cv2.LINE_AA)
+            cv2.drawMarker(canvas, (x, y), bgr, cv2.MARKER_CROSS, radius * 2, max(1, thickness // 2))
+            continue
+        cv2.polylines(canvas, [pts], kind != "polyline", bgr, thickness, lineType=cv2.LINE_AA)
+        for hole in _holes(ann):
+            cv2.polylines(canvas, [hole], True, bgr, thickness, lineType=cv2.LINE_AA)
 
     for ann, _, bgr in shapes:
         if isinstance(ann, KeypointAnnotation):
@@ -320,6 +345,15 @@ def _draw_dimensions(canvas: np.ndarray, ann, style: PlotStyle, thickness: int, 
     gap = cap + 2
     tag_h = _tag_height(font_scale, font_thickness)
     fmt = lambda px: format_length(px, style.mm_per_pixel)
+
+    kind = _kind(ann)
+    if kind == "point":
+        return
+    if kind == "polyline":  # Its length, next to its last point
+        end = ann.outline()[-1]
+        _text_tag(canvas, f"L {fmt(ann.length)}", int(end[0] + gap), int(end[1] - tag_h / 2),
+                  font_scale, font_thickness, placed)
+        return
 
     if style.dimension_mode == DIMENSIONS_OBJECT:
         length, breadth, angle, (cx, cy) = oriented_dimensions(ann)

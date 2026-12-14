@@ -8,7 +8,10 @@ from pathlib import Path
 from typing import List, Dict, Optional, Sequence
 from datetime import datetime
 
-from ..models import Project, ImageEntry, PolygonAnnotation, BBoxAnnotation, OBBAnnotation, KeypointAnnotation
+from ..models import (
+    Project, ImageEntry, PolygonAnnotation, BBoxAnnotation, OBBAnnotation, KeypointAnnotation,
+    PolylineAnnotation, PointAnnotation,
+)
 
 log = logging.getLogger(__name__)
 
@@ -116,6 +119,8 @@ class YOLOExporter:
         }[task]
         lines = []
         for ann in image.labels:
+            if isinstance(ann, (PolylineAnnotation, PointAnnotation)):
+                continue  # No YOLO equivalent
             line = builder(ann, image.width, image.height)
             if line:
                 lines.append(line)
@@ -152,7 +157,10 @@ class YOLOExporter:
     
     @classmethod
     def _segmentation_line(cls, ann, width: int, height: int) -> Optional[str]:
-        if isinstance(ann, (PolygonAnnotation, OBBAnnotation)):
+        if isinstance(ann, PolygonAnnotation) and ann.holes:
+            from .shape_ops import single_ring
+            points = single_ring(ann)  # Holes kept through keyhole bridges
+        elif isinstance(ann, (PolygonAnnotation, OBBAnnotation)):
             points = ann.points
         else:
             # Convert bbox to polygon
@@ -501,6 +509,24 @@ class YOLOExporter:
         return None
 
 
+def coco_rle(mask) -> dict:
+    """COCO RLE ({"size", "counts"}) of a binary mask; compressed with pycocotools when installed."""
+    import numpy as np
+    mask = np.asarray(mask, dtype=np.uint8)
+    try:
+        from pycocotools import mask as mask_utils
+        rle = mask_utils.encode(np.asfortranarray(mask))
+        return {"size": [int(v) for v in rle["size"]], "counts": rle["counts"].decode("ascii")}
+    except ImportError:
+        flat = mask.flatten(order="F")
+        change = np.flatnonzero(np.diff(flat)) + 1
+        bounds = np.concatenate([[0], change, [flat.size]])
+        counts = np.diff(bounds).tolist()
+        if flat.size and flat[0] == 1:
+            counts = [0] + counts
+        return {"size": list(mask.shape), "counts": counts}
+
+
 class COCOExporter:
     """
     Export/Import COCO format annotations.
@@ -523,7 +549,9 @@ class COCOExporter:
                 "categories": [],
             }
             
-            from .keypoint_io import coco_category_fields, coco_keypoint_fields, ensure_image_size
+            from .keypoint_io import coco_category_fields, coco_keypoint_fields, ensure_image_size, export_attributes
+            from .shape_ops import shape_mask
+            skipped = 0
 
             # Categories (keypoint classes also list their keypoint names and skeleton)
             for c in project.classes:
@@ -534,6 +562,8 @@ class COCOExporter:
                 }
                 if c.keypoints is not None:
                     category.update(coco_category_fields(c.keypoints))
+                if c.attributes:
+                    category["attributes"] = [a.to_dict() for a in c.attributes]
                 coco["categories"].append(category)
 
             # Images and annotations
@@ -544,20 +574,29 @@ class COCOExporter:
                 if image.labels:
                     ensure_image_size(image)  # Images never opened have no size yet
 
-                coco["images"].append({
+                coco_image = {
                     "id": img_id,
                     "file_name": file_names[img_idx],
                     "width": image.width,
                     "height": image.height,
-                })
+                }
+                if image.tags:
+                    coco_image["tags"] = list(image.tags)
+                coco["images"].append(coco_image)
 
                 for ann in image.labels:
+                    if isinstance(ann, (PolylineAnnotation, PointAnnotation)):
+                        skipped += 1  # No COCO equivalent (CVAT XML / Datumaro keep them)
+                        continue
                     coco_ann = {
                         "id": ann_id,
                         "image_id": img_id,
                         "category_id": ann.class_id,
                         "iscrowd": 0,
                     }
+                    attributes = export_attributes(ann)
+                    if attributes:
+                        coco_ann["attributes"] = attributes
 
                     schema = project.keypoint_schema(ann.class_id)
                     if isinstance(ann, KeypointAnnotation) and schema is not None:
@@ -565,6 +604,11 @@ class COCOExporter:
                         coco_ann["area"] = ann.area
                         coco_ann["segmentation"] = []
                         coco_ann.update(coco_keypoint_fields(ann, schema, image.width, image.height))
+                    elif isinstance(ann, PolygonAnnotation) and ann.holes and image.width and image.height:
+                        # Polygon lists can't express holes: use RLE of the mask
+                        coco_ann["segmentation"] = coco_rle(shape_mask(ann, image.width, image.height))
+                        coco_ann["bbox"] = list(ann.get_bounding_box())
+                        coco_ann["area"] = ann.area
                     elif isinstance(ann, (PolygonAnnotation, OBBAnnotation)):
                         # Flatten polygon points
                         segmentation = []
@@ -583,9 +627,12 @@ class COCOExporter:
                     coco["annotations"].append(coco_ann)
                     ann_id += 1
             
+            if project.tag_definitions:
+                coco["info"]["image_tags"] = list(project.tag_definitions)
             with open(output_file, 'w', encoding='utf-8') as f:
-                json.dump(coco, f, indent=2)
-            
+                json.dump(coco, f, indent=2, ensure_ascii=False)
+            if skipped:
+                log.info("COCO export: %d polyline/point labels left out (no COCO equivalent)", skipped)
             return True
             
         except Exception:
@@ -715,7 +762,15 @@ class SAM2Exporter:
         
         ann_id = 1
         for ann in image.labels:
-            if isinstance(ann, (PolygonAnnotation, OBBAnnotation)):
+            if isinstance(ann, (PolylineAnnotation, PointAnnotation)):
+                continue  # No mask
+            if isinstance(ann, PolygonAnnotation) and ann.holes:
+                from .shape_ops import shape_mask
+                mask = shape_mask(ann, image.width, image.height)
+                rle = cls._mask_to_rle(mask)
+                bbox = ann.get_bounding_box()
+                area = ann.area
+            elif isinstance(ann, (PolygonAnnotation, OBBAnnotation)):
                 # Convert polygon to mask then RLE
                 mask = cls._polygon_to_mask(
                     ann.points, image.width, image.height

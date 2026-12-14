@@ -85,6 +85,8 @@ def run_job(ws, job_id: str) -> int:
     try:
         kind = job["kind"]
         if kind == "train":
+            from ..tracking import open_tracker
+            ctx.tracker = open_tracker(ws, exp)
             result = _run_train(ctx)
             status, message = result["status"], result.get("message", "")
         elif kind == "evaluate":
@@ -117,6 +119,9 @@ def run_job(ws, job_id: str) -> int:
     finally:
         hb.stop_event.set()
         hb.join(timeout=5)
+        if ctx.tracker is not None:
+            ctx.tracker.finish(status, (result or {}).get("best_checkpoint", ""),
+                               (result or {}).get("final_metrics") or {})
     values = {"status": status, "finished_at": time.time(), "message": message or status.capitalize(),
               "error": error, "result_json": result or {}}
     if status == "completed":

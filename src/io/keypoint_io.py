@@ -25,7 +25,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from ..models import (
     ImageEntry, KeypointAnnotation, Keypoint, KeypointSchema, NOT_LABELED, OCCLUDED, VISIBLE,
-    VISIBILITY_NAMES, PolygonAnnotation, OBBAnnotation,
+    VISIBILITY_NAMES, PolygonAnnotation, OBBAnnotation, PolylineAnnotation, PointAnnotation,
 )
 from ..models.keypoints import flip_idx_errors
 
@@ -49,6 +49,15 @@ class PoseExportOptions:
 
 
 # Helpers ----------------------------------------------------------------------
+
+def export_attributes(ann) -> dict:
+    """An annotation's attribute values plus who made and reviewed it (empty fields left out)."""
+    out = dict(getattr(ann, "attributes", None) or {})
+    for key in ("created_by", "reviewed_by"):
+        value = getattr(ann, key, "")
+        if value:
+            out[key] = value
+    return out
 
 def ensure_image_size(image: ImageEntry) -> bool:
     """Images never opened in the viewer have no size yet; read it from the file header."""
@@ -419,6 +428,39 @@ def _sub(parent, tag, text=None, **attrs):
     return el
 
 
+def _cvat_value(value) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def _cvat_attributes(element, ann):
+    for name, value in export_attributes(ann).items():
+        if value is not None:
+            _sub(element, "attribute", _cvat_value(value), name=name)
+    return element
+
+
+def _cvat_mask(img, common, ann, width: int, height: int):
+    import numpy as np
+    from .shape_ops import shape_mask
+    mask = shape_mask(ann, width, height)
+    ys, xs = np.nonzero(mask)
+    if not len(xs):
+        left = top = right = bottom = 0
+        crop = np.zeros((1, 1), dtype=np.uint8)
+    else:
+        left, top, right, bottom = int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
+        crop = mask[top:bottom + 1, left:right + 1]
+    flat = crop.flatten()
+    change = np.flatnonzero(np.diff(flat)) + 1
+    runs = np.diff(np.concatenate([[0], change, [flat.size]])).tolist()
+    if flat.size and flat[0] == 1:
+        runs = [0] + runs
+    return _sub(img, "mask", **common, rle=", ".join(str(r) for r in runs),
+                left=left, top=top, width=right - left + 1, height=bottom - top + 1, z_order=0)
+
+
 def export_cvat_xml(project, path: str) -> Dict[str, int]:
     """CVAT for images 1.1. Keypoint classes become skeleton labels. Returns counts."""
     skeleton_classes = {c.id: c for c in pose_classes(project)}
@@ -441,13 +483,21 @@ def export_cvat_xml(project, path: str) -> Dict[str, int]:
         label = _sub(labels, "label")
         _sub(label, "name", c.name)
         _sub(label, "color", c.color)
+        _sub(label, "type", "skeleton" if c.id in skeleton_classes else "any")
+        specs = _sub(label, "attributes")
+        for a in getattr(c, "attributes", []):
+            spec = _sub(specs, "attribute")
+            _sub(spec, "name", a.name)
+            _sub(spec, "mutable", "False")
+            kind = {"bool": "checkbox", "choice": "select", "int": "number",
+                    "float": "number", "text": "text"}[a.kind]
+            _sub(spec, "input_type", kind)
+            _sub(spec, "default_value", "" if a.default is None else _cvat_value(a.default))
+            values = ([_cvat_value(v) for v in a.choices] if a.kind == "choice"
+                      else ["false", "true"] if a.kind == "bool" else [])
+            _sub(spec, "values", "\n".join(values))
         if c.id in skeleton_classes:
-            _sub(label, "type", "skeleton")
-            _sub(label, "attributes")
             _sub(label, "svg", _svg_for(c.keypoints))
-        else:
-            _sub(label, "type", "any")
-            _sub(label, "attributes")
     for c in skeleton_classes.values():
         for name in c.keypoints.names:
             sub = _sub(labels, "label")
@@ -456,6 +506,14 @@ def export_cvat_xml(project, path: str) -> Dict[str, int]:
             _sub(sub, "type", "points")
             _sub(sub, "attributes")
             _sub(sub, "parent", c.name)
+    class_names = {c.name for c in project.classes}
+    for tag in getattr(project, "tag_definitions", []):
+        if tag not in class_names:  # Image tags are CVAT "tag" labels
+            label = _sub(labels, "label")
+            _sub(label, "name", tag)
+            _sub(label, "color", "#888888")
+            _sub(label, "type", "tag")
+            _sub(label, "attributes")
     _sub(meta, "dumped", now)
 
     counts = {"images": 0, "skeletons": 0, "boxes": 0, "polygons": 0}
@@ -463,6 +521,8 @@ def export_cvat_xml(project, path: str) -> Dict[str, int]:
         ensure_image_size(image)
         img = _sub(root, "image", id=index, name=image.filename, width=image.width, height=image.height)
         counts["images"] += 1
+        for tag in getattr(image, "tags", []):
+            _sub(img, "tag", label=tag, source="manual")
         for ann in image.labels:
             source = "manual" if ann.source.value == "manual" else "auto"
             common = {"label": ann.class_name, "source": source, "occluded": 0}
@@ -474,6 +534,7 @@ def export_cvat_xml(project, path: str) -> Dict[str, int]:
                     counts["boxes"] += 1
                     continue
                 skel = _sub(img, "skeleton", label=ann.class_name, source=source, z_order=0)
+                _cvat_attributes(skel, ann)
                 points, _ = schema_points(ann, cls.keypoints, image.width, image.height)
                 for name, (x, y, v) in zip(cls.keypoints.names, points):
                     _sub(skel, "points", label=name, source=source,
@@ -481,13 +542,24 @@ def export_cvat_xml(project, path: str) -> Dict[str, int]:
                 counts["skeletons"] += 1
             elif ann.class_id in skeleton_classes:
                 continue  # A skeleton label can't hold other shapes (reported by validate)
+            elif isinstance(ann, (PolylineAnnotation, PointAnnotation)):
+                tag = "polyline" if isinstance(ann, PolylineAnnotation) else "points"
+                pts = ";".join(f"{x:.2f},{y:.2f}" for x, y in ann.outline())
+                _cvat_attributes(_sub(img, tag, **common, points=pts, z_order=0), ann)
+                counts[tag] = counts.get(tag, 0) + 1
+            elif isinstance(ann, PolygonAnnotation) and ann.holes:
+                # CVAT polygons have no holes: write the mask (CVAT 2.x RLE, row-major
+                # runs starting with background, over the shape's box)
+                _cvat_attributes(_cvat_mask(img, common, ann, image.width, image.height), ann)
+                counts["masks"] = counts.get("masks", 0) + 1
             elif isinstance(ann, (PolygonAnnotation, OBBAnnotation)):
                 pts = ";".join(f"{x:.2f},{y:.2f}" for x, y in ann.points)
-                _sub(img, "polygon", **common, points=pts, z_order=0)
+                _cvat_attributes(_sub(img, "polygon", **common, points=pts, z_order=0), ann)
                 counts["polygons"] += 1
             else:
-                _sub(img, "box", **common, xtl=f"{ann.x:.2f}", ytl=f"{ann.y:.2f}",
-                     xbr=f"{ann.x + ann.width:.2f}", ybr=f"{ann.y + ann.height:.2f}", z_order=0)
+                _cvat_attributes(_sub(img, "box", **common, xtl=f"{ann.x:.2f}", ytl=f"{ann.y:.2f}",
+                                      xbr=f"{ann.x + ann.width:.2f}", ybr=f"{ann.y + ann.height:.2f}",
+                                      z_order=0), ann)
                 counts["boxes"] += 1
 
     ET.indent(root)
@@ -507,7 +579,8 @@ def export_datumaro(project, folder: str) -> Dict[str, int]:
     classes = sorted(project.classes, key=lambda c: c.id)
     label_id = {c.id: i for i, c in enumerate(classes)}
     categories = {
-        "label": {"labels": [{"name": c.name, "parent": "", "attributes": []} for c in classes],
+        "label": {"labels": [{"name": c.name, "parent": "",
+                              "attributes": [a.name for a in getattr(c, "attributes", [])]} for c in classes],
                   "attributes": []},
         "points": {"items": [{"label_id": label_id[c.id], "labels": list(c.keypoints.names),
                               "joints": [[a + 1, b + 1] for a, b in c.keypoints.skeleton]}
@@ -523,7 +596,7 @@ def export_datumaro(project, folder: str) -> Dict[str, int]:
             lid = label_id.get(ann.class_id)
             if lid is None:
                 continue
-            common = {"attributes": {}, "label_id": lid, "z_order": 0}
+            common = {"attributes": export_attributes(ann), "label_id": lid, "z_order": 0}
             if ann.track_id is not None:
                 common["attributes"]["track_id"] = ann.track_id
             if isinstance(ann, KeypointAnnotation):
@@ -537,6 +610,19 @@ def export_datumaro(project, folder: str) -> Dict[str, int]:
                                  "points": [c for x, y, _ in points for c in (_r(x), _r(y))],
                                  "visibility": [v for _, _, v in points], **common})
                 counts["instances"] += 1
+            elif isinstance(ann, (PolylineAnnotation, PointAnnotation)):
+                kind = "polyline" if isinstance(ann, PolylineAnnotation) else "points"
+                extra = {} if kind == "polyline" else {"visibility": [2]}
+                anns.append({"id": len(anns), "type": kind, "group": 0,
+                             "points": [c for x, y in ann.outline() for c in (_r(x), _r(y))], **extra, **common})
+                counts["shapes"] += 1
+            elif isinstance(ann, PolygonAnnotation) and ann.holes:
+                # Datumaro polygons have no holes: one mask annotation (COCO RLE)
+                from .exporters import coco_rle
+                from .shape_ops import shape_mask
+                anns.append({"id": len(anns), "type": "mask", "group": 0,
+                             "rle": coco_rle(shape_mask(ann, image.width, image.height)), **common})
+                counts["shapes"] += 1
             elif isinstance(ann, (PolygonAnnotation, OBBAnnotation)):
                 anns.append({"id": len(anns), "type": "polygon", "group": 0,
                              "points": [c for x, y in ann.points for c in (_r(x), _r(y))], **common})
@@ -545,7 +631,8 @@ def export_datumaro(project, folder: str) -> Dict[str, int]:
                 anns.append({"id": len(anns), "type": "bbox", "group": 0,
                              "bbox": [_r(ann.x), _r(ann.y), _r(ann.width), _r(ann.height)], **common})
                 counts["shapes"] += 1
-        items.append({"id": Path(image.filename).stem, "annotations": anns,
+        item_attrs = {"tags": list(image.tags)} if getattr(image, "tags", None) else {}
+        items.append({"id": Path(image.filename).stem, "annotations": anns, "attr": item_attrs,
                       "image": {"path": image.filename, "size": [image.height, image.width]}})
         counts["images"] += 1
 
@@ -589,7 +676,8 @@ def export_keypoints_json(project, path: str) -> Dict[str, int]:
     count = 0
     for image, ann, schema in _instances(project):
         entry = images.setdefault(image.path, {"file": image.filename, "path": image.path,
-                                               "width": image.width, "height": image.height, "instances": []})
+                                               "width": image.width, "height": image.height,
+                                               "tags": list(getattr(image, "tags", [])), "instances": []})
         entry["instances"].append({
             "instance_id": ann.id,
             "track_id": ann.track_id,
@@ -597,6 +685,7 @@ def export_keypoints_json(project, path: str) -> Dict[str, int]:
             "class_name": ann.class_name,
             "source": ann.source.value,
             "confidence": ann.confidence,
+            "attributes": export_attributes(ann),
             "bbox": [_r(ann.x), _r(ann.y), _r(ann.width), _r(ann.height)],
             "keypoints": [{"index": i, "name": name,
                            "x": _r(x) if v else None, "y": _r(y) if v else None,
@@ -616,7 +705,7 @@ def export_keypoints_json(project, path: str) -> Dict[str, int]:
 
 CSV_COLUMNS = ["image", "image_width", "image_height", "instance_id", "track_id", "class_id", "class_name",
                "bbox_x", "bbox_y", "bbox_w", "bbox_h", "keypoint_index", "keypoint_name", "x", "y",
-               "visibility", "visibility_name"]
+               "visibility", "visibility_name", "image_tags", "attributes"]
 
 
 def export_keypoints_csv(project, path: str) -> Dict[str, int]:
@@ -631,7 +720,9 @@ def export_keypoints_csv(project, path: str) -> Dict[str, int]:
             base = {"image": image.filename, "image_width": image.width, "image_height": image.height,
                     "instance_id": ann.id, "track_id": "" if ann.track_id is None else ann.track_id,
                     "class_id": ann.class_id, "class_name": ann.class_name,
-                    "bbox_x": _r(ann.x), "bbox_y": _r(ann.y), "bbox_w": _r(ann.width), "bbox_h": _r(ann.height)}
+                    "bbox_x": _r(ann.x), "bbox_y": _r(ann.y), "bbox_w": _r(ann.width), "bbox_h": _r(ann.height),
+                    "image_tags": ";".join(getattr(image, "tags", [])),
+                    "attributes": json.dumps(export_attributes(ann), ensure_ascii=False) if export_attributes(ann) else ""}
             for i, name, x, y, v in _named_points(ann, schema, image.width, image.height):
                 writer.writerow({**base, "keypoint_index": i, "keypoint_name": name,
                                  "x": _r(x) if v else "", "y": _r(y) if v else "",

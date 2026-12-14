@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from src.io.image_io import imread as _imread  # unicode-safe, EXIF orientation applied
+from pathlib import Path
 from typing import Any, Dict
 
 import numpy as np
@@ -124,6 +125,7 @@ class ModelsPage(QWidget):
                               ("eval", "Evaluate...", self._evaluate), ("export", "Export...", self._export),
                               ("infer", "Try in playground", self._playground), ("rename", "Rename / notes...",
                                                                                  self._rename),
+                              ("card", "Model card...", self._model_card),
                               ("trust", "Mark trusted...", self._trust), ("archive", "Archive", self._archive),
                               ("delete", "Delete...", self._delete), ("compare", "Compare selected", self._compare)):
             b = QPushButton(text)
@@ -296,6 +298,27 @@ class ModelsPage(QWidget):
         m = self._current()
         if m:
             self.win.goto("inference").select_model(m["id"])
+
+    def _model_card(self):
+        m = self._current()
+        if not m:
+            return
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+        from PySide6.QtWidgets import QFileDialog
+        from src.studio.model_card import write_model_card
+        default = str(self.win.ws.root / "exports" / f"{m['name']}_v{m['version']}_model_card.html")
+        Path(default).parent.mkdir(parents=True, exist_ok=True)
+        path, _ = QFileDialog.getSaveFileName(self, "Save Model Card", default,
+                                              "HTML (*.html);;Markdown (*.md)")
+        if not path:
+            return
+        try:
+            write_model_card(self.win.ws, m["id"], path)
+        except Exception as e:
+            error(self, f"Could not write the model card:\n{e}")
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(path))
 
     def _rename(self):
         m = self._current()

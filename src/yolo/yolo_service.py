@@ -45,6 +45,10 @@ class YoloSettings:
 
     # Pose models: keypoints below this confidence count as not found
     keypoint_confidence: float = 0.5
+    # Tiled (SAHI-style) inference for large images with small objects: 0 = off
+    tile_size: int = 0
+    tile_overlap: float = 0.2
+    tile_full_image: bool = True  # Also run on the whole image (finds the large objects)
 
 
 @dataclass
@@ -182,16 +186,53 @@ class YoloService:
     
     def predict(self, image_path: str) -> Optional[YoloResult]:
         """
-        Run YOLO prediction on an image.
+        Run YOLO prediction on an image (tiled when settings.tile_size > 0
+        and the image is larger than a tile).
         Returns YoloResult with all predictions.
         """
         if not self.is_loaded:
             return None
-        
+        if self.settings.tile_size > 0:
+            return self._predict_tiled(image_path)
+        return self._predict_source(image_path)
+
+    def _predict_tiled(self, image_path: str) -> Optional[YoloResult]:
+        from ..io.image_io import imread
+        from ..io.tiling import predict_tiled, tile_grid
+        image = imread(image_path)
+        if image is None:
+            return None
+        if image.ndim == 3 and image.shape[2] == 4:
+            image = cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
+        elif image.ndim == 2:
+            image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+        if image.dtype != np.uint8:
+            image = cv2.normalize(image, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
+        h, w = image.shape[:2]
+        s = self.settings
+        if len(tile_grid(w, h, s.tile_size, s.tile_overlap)) == 1:
+            return self._predict_source(image)
+
+        def predict(crop):
+            result = self._predict_source(np.ascontiguousarray(crop))
+            return result.predictions if result else []
+
+        predictions = predict_tiled(image, predict, s.tile_size, s.tile_overlap, full_image=s.tile_full_image,
+                                    match=0.6)
+        predictions = predictions[: s.max_detections]
+        return YoloResult(
+            predictions=predictions, model_name=self._model_name, weights_hash=self._weights_hash,
+            inference_settings={"confidence": s.confidence_threshold, "iou": s.iou_threshold, "device": s.device,
+                                "tile_size": s.tile_size, "tile_overlap": s.tile_overlap},
+            image_size=(w, h),
+        )
+
+    def _predict_source(self, source) -> Optional[YoloResult]:
+        """One prediction on an image path or a BGR array."""
         try:
             # Run inference
             results = self._model.predict(
-                image_path,
+                source,
                 conf=self.settings.confidence_threshold,
                 iou=self.settings.iou_threshold,
                 max_det=self.settings.max_detections,

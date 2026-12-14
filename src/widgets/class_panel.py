@@ -23,6 +23,7 @@ class ClassPanel(QWidget):
     class_removed = Signal(int)  # class_id
     class_modified = Signal(object)  # ClassDefinition
     keypoint_schema_requested = Signal(int)  # class_id
+    attributes_requested = Signal(int)  # class_id
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -137,6 +138,8 @@ class ClassPanel(QWidget):
         class_id = item.data(Qt.UserRole)
         schema_action = menu.addAction("Keypoint Schema...")
         schema_action.triggered.connect(lambda: self.keypoint_schema_requested.emit(class_id))
+        attributes_action = menu.addAction("Attributes...")
+        attributes_action.triggered.connect(lambda: self.attributes_requested.emit(class_id))
 
         menu.addSeparator()
         

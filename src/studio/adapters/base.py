@@ -181,3 +181,9 @@ def _ensure_builtin():
     register_adapter(YoloAdapter())
     register_adapter(Sam2Adapter())
     register_adapter(RtDetrAdapter())
+    try:
+        import torchvision  # noqa: F401
+        from .maskrcnn import MaskRcnnAdapter
+        register_adapter(MaskRcnnAdapter())
+    except ImportError:
+        pass  # torchvision missing: the adapter is simply not offered

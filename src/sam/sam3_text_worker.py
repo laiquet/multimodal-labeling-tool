@@ -58,6 +58,10 @@ class Sam3TextWorker(QRunnable):
             if self._cancelled:
                 return
             
+            if getattr(self.sam3_service.settings, "tile_size", 0) > 0:
+                self._run_tiled(request_id)
+                return
+
             # Set image
             self.signals.progress.emit(request_id, "Loading image for SAM3...")
             if not self.sam3_service.set_image(self.request.image_path):
@@ -117,6 +121,23 @@ class Sam3TextWorker(QRunnable):
             traceback.print_exc()
             self.signals.error.emit(request_id, str(e))
     
+    def _run_tiled(self, request_id):
+        prompts = self.request.text_prompts
+        self.signals.progress.emit(request_id, f"Running SAM3 on tiles: '{', '.join(prompts)}'...")
+        preds = self.sam3_service.predict_polygons(self.request.image_path, prompts)
+        if self._cancelled:
+            return
+        if not preds:
+            self.signals.finished.emit(Sam3TextResult(request_id=request_id, success=False, polygons=[], labels=[],
+                                                      error="No objects found matching the text prompt"))
+            return
+        self.signals.finished.emit(Sam3TextResult(
+            request_id=request_id, success=True,
+            polygons=[p["points"] for p in preds], labels=[p["class_name"] for p in preds],
+            pixel_areas=[p["mask_area"] if p["mask_area"] is not None else int(round(self._polygon_area(p["points"])))
+                         for p in preds],
+        ))
+
     def cancel(self):
         """Cancel the worker."""
         self._cancelled = True

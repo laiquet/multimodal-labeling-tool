@@ -97,6 +97,18 @@ class ImagesPanel(QWidget):
         row.addWidget(self._sort)
         layout.addLayout(row)
 
+        self._tag_filter = QComboBox()
+        self._tag_filter.setToolTip("Show only images with this tag")
+        self._tag_filter.currentIndexChanged.connect(self._rebuild)
+        layout.addWidget(self._tag_filter)
+        self.set_tag_names([])
+        self._me = ""
+        self._assign_filter = QComboBox()
+        self._assign_filter.setToolTip("Show only images assigned to someone (Review → Assign Images)")
+        self._assign_filter.currentIndexChanged.connect(self._rebuild)
+        layout.addWidget(self._assign_filter)
+        self.set_assignees([])
+
         self._search = QLineEdit()
         self._search.setPlaceholderText("Filter by file name")
         self._search.setClearButtonEnabled(True)
@@ -118,6 +130,38 @@ class ImagesPanel(QWidget):
         self._images = images or []
         self._current = current_index
         self._rebuild()
+
+    def set_tag_names(self, names):
+        """Tags offered in the tag filter (the project's tag list)."""
+        current = self._tag_filter.currentData()
+        self._tag_filter.blockSignals(True)
+        self._tag_filter.clear()
+        self._tag_filter.addItem("Any tags", None)
+        self._tag_filter.addItem("No tags", "")
+        for name in names:
+            self._tag_filter.addItem(f"Tag: {name}", name)
+        index = self._tag_filter.findData(current)
+        self._tag_filter.setCurrentIndex(index if index >= 0 else 0)
+        self._tag_filter.setVisible(bool(names))
+        self._tag_filter.blockSignals(False)
+
+    def set_assignees(self, names, me: str = ""):
+        """Annotators offered in the assignment filter; `me` is the current annotator."""
+        self._me = me
+        current = self._assign_filter.currentData()
+        self._assign_filter.blockSignals(True)
+        self._assign_filter.clear()
+        self._assign_filter.addItem("Anyone's images", None)
+        if me:
+            self._assign_filter.addItem(f"My images ({me})", me)
+        self._assign_filter.addItem("Unassigned", "")
+        for name in names:
+            if name != me:
+                self._assign_filter.addItem(f"Assigned to {name}", name)
+        index = self._assign_filter.findData(current)
+        self._assign_filter.setCurrentIndex(index if index >= 0 else 0)
+        self._assign_filter.setVisible(bool(names))
+        self._assign_filter.blockSignals(False)
 
     def set_current(self, index: int):
         self._current = index
@@ -144,6 +188,8 @@ class ImagesPanel(QWidget):
         order = uncertainty_order(images) if self._sort.currentData() == SORT_UNCERTAIN else range(len(images))
         accept = FILTERS[self._filter.currentIndex()][1]
         needle = self._search.text().strip().lower()
+        tag = self._tag_filter.currentData()
+        assignee = self._assign_filter.currentData()
 
         self._list.blockSignals(True)
         self._list.clear()
@@ -154,8 +200,16 @@ class ImagesPanel(QWidget):
                 continue
             if needle and needle not in img.filename.lower():
                 continue
+            if tag is not None and (tag not in img.tags if tag else bool(img.tags)):
+                continue
+            if assignee is not None and getattr(img, "assigned_to", "") != assignee:
+                continue
             symbol, color, desc = STATUS_STYLE[status]
             text = f"{symbol}  {index + 1}. {img.filename}"
+            if img.tags:
+                text += "   [" + ", ".join(img.tags) + "]"
+            if getattr(img, "assigned_to", "") and img.assigned_to != self._me:
+                text += f"   → {img.assigned_to}"
             conf = proposal_confidence(img)
             if conf is not None:
                 text += f"   ({conf:.2f})"
@@ -163,6 +217,7 @@ class ImagesPanel(QWidget):
             item.setData(Qt.UserRole, index)
             item.setForeground(QColor(color))
             item.setToolTip(f"{desc} · {len(img.annotations)} shape(s)"
+                            + (f" · assigned to {img.assigned_to}" if getattr(img, "assigned_to", "") else "")
                             + (f" · mean proposal confidence {conf:.2f}" if conf is not None else ""))
             if index == self._current:
                 font = item.font()

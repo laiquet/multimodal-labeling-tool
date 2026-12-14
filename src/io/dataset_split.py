@@ -9,6 +9,10 @@ YOLO layout (standard Roboflow/Ultralytics style):
 
 SAM 2 layout (image and JSON side by side, per split):
     <out>/{train,valid,test}/<image> + <image stem>.json
+
+With SplitSettings.augment, each training image also gets augmented copies
+(<stem>_aug1, <stem>_aug2, ...; see augmentation.py). Validation and test
+images are never augmented.
 """
 import json
 import random
@@ -38,6 +42,7 @@ class SplitSettings:
     ratios: Sequence[int] = DEFAULT_RATIOS  # percentages for train/val/test
     seed: int = 42
     include_unlabeled: bool = False
+    augment: Optional[object] = None  # augmentation.AugmentSettings: extra copies of the training images
 
 
 def split_counts(n: int, ratios: Sequence[int]) -> List[int]:
@@ -83,6 +88,22 @@ def exportable_images(project: Project, include_unlabeled: bool, fmt: str = "") 
         return [img for img in project.images if include_unlabeled or keypoint_instances(img)]
     return [img for img in project.images
             if include_unlabeled or img.labels]
+
+
+def proposal_only_images(project: Project):
+    """(images whose shapes are all unaccepted proposals, number of such proposals): left out of exports."""
+    images = [img for img in project.images if img.annotations and not img.labels]
+    return len(images), sum(len(img.annotations) for img in images)
+
+
+def proposals_hint(project: Project) -> str:
+    """Why images with shapes aren't exported, and what to do; '' when nothing is waiting."""
+    n_images, n_props = proposal_only_images(project)
+    if not n_images:
+        return ""
+    return (f"{n_images} image(s) have only model proposals ({n_props}) that haven't been accepted, so "
+            "they are left out. Accept them first: Review → Accept Proposals & Next (Y) image by image, or "
+            "Review → Accept All Proposals in Project.")
 
 
 def _ensure_size(image: ImageEntry):
@@ -141,8 +162,13 @@ def export_split(project: Project, output_dir: str, fmt: str,
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
 
-    total = len(images)
+    augment = settings.augment if settings.augment is not None and settings.augment.active else None
+    copies = augment.copies if augment else 0
+    total = len(images) + copies * len(splits["train"])
     done = 0
+    augmented = []  # (stem, source image) of every augmented copy
+    used_stems = {v.lower() for v in stems.values()}
+    classes_by_id = {c.id: c for c in project.classes}
     if progress and progress(done, total) is False:
         raise ExportCancelled()
 
@@ -164,22 +190,28 @@ def export_split(project: Project, output_dir: str, fmt: str,
             image_name = stem + Path(image.filename).suffix
             shutil.copy2(image.path, image_dir / image_name)
 
-            if fmt == "sam2":
-                data = SAM2Exporter.build_image_data(image, done + 1, image_name)
-                with open(label_dir / (stem + ".json"), "w", encoding="utf-8") as f:
-                    json.dump(data, f, indent=2)
-            else:
-                # Images without annotations get an empty label file (background)
-                lines = pose.label_lines(image) if pose else YOLOExporter.label_lines(image, fmt)
-                YOLOExporter.write_label_file(label_dir / (stem + ".txt"), lines)
+            _write_labels(image, fmt, pose, label_dir, stem, image_name, done + 1)
 
             done += 1
             if progress and progress(done, total) is False:
                 raise ExportCancelled()
 
+            if split_name == "train" and augment:
+                for aug_stem, entry in _augmented_copies(image, split_images, augment, stem, used_stems,
+                                                         classes_by_id, image_dir):
+                    _write_labels(entry, fmt, pose, label_dir, aug_stem, Path(entry.path).name, done + 1)
+                    augmented.append((aug_stem, image))
+                    done += 1
+                    if progress and progress(done, total) is False:
+                        raise ExportCancelled()
+
     counts = {name: len(imgs) for name, imgs in splits.items()}
+    if augment:
+        counts["train"] += len(augmented)
+        counts["augmented"] = len(augmented)
     if fmt != "sam2":
-        yaml_splits = {name: f"{SPLIT_DIRS[name]}/images" for name, c in counts.items() if c}
+        yaml_splits = {name: f"{SPLIT_DIRS[name]}/images" for name, c in counts.items()
+                       if c and name in SPLIT_DIRS}
         # YOLO training requires a val set; fall back to train if it is empty
         yaml_splits.setdefault("val", yaml_splits.get("train", "train/images"))
         if pose:
@@ -187,14 +219,68 @@ def export_split(project: Project, output_dir: str, fmt: str,
             (out / "classes.txt").write_text("".join(f"{n}\n" for n in pose.names), encoding="utf-8")
         else:
             YOLOExporter._write_classes(project, out, yaml_splits)
-    _write_split_lists(out, splits, stems)
+    _write_split_lists(out, splits, stems, augmented)
+    if augment:
+        (out / "augmentation.json").write_text(json.dumps(augment.to_dict(), indent=2), encoding="utf-8")
     return counts
 
 
+def _write_labels(image: ImageEntry, fmt: str, pose, label_dir: Path, stem: str, image_name: str, number: int):
+    if fmt == "sam2":
+        data = SAM2Exporter.build_image_data(image, number, image_name)
+        with open(label_dir / (stem + ".json"), "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+    else:
+        # Images without annotations get an empty label file (background)
+        lines = pose.label_lines(image) if pose else YOLOExporter.label_lines(image, fmt)
+        YOLOExporter.write_label_file(label_dir / (stem + ".txt"), lines)
+
+
+def _augmented_copies(image: ImageEntry, pool: Sequence[ImageEntry], augment, stem: str, used_stems: set,
+                      classes_by_id: dict, image_dir: Path):
+    """Yield (stem, ImageEntry of the written copy) for each augmented output of `image`."""
+    from .augmentation import augment as augment_one, rng_for
+    from .image_io import imread
+    from .label_plotter import save_image
+    pixels = imread(image.path)
+    if pixels is None:
+        return
+    index = next(i for i, img in enumerate(pool) if img is image)
+    suffix = Path(image.filename).suffix.lower()
+    if suffix not in (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"):
+        suffix = ".jpg"
+    for k in range(augment.copies):
+        rng = rng_for(augment, index, k)
+
+        def others(rng=rng):
+            if len(pool) < 2:
+                return None
+            other = pool[int(rng.integers(0, len(pool)))]
+            while other is image:
+                other = pool[int(rng.integers(0, len(pool)))]
+            data = imread(other.path)
+            return None if data is None else (data, list(other.labels))
+
+        sample = augment_one(pixels, image.labels, augment, rng, classes_by_id, others)
+        aug_stem, n = f"{stem}_aug{k + 1}", 0
+        while aug_stem.lower() in used_stems:
+            n += 1
+            aug_stem = f"{stem}_aug{k + 1}_{n}"
+        used_stems.add(aug_stem.lower())
+        path = image_dir / (aug_stem + suffix)
+        if not save_image(sample.image, str(path)):
+            raise OSError(f"Could not write {path}")
+        h, w = sample.image.shape[:2]
+        yield aug_stem, ImageEntry(path=str(path), filename=path.name, width=w, height=h,
+                                   annotations=sample.annotations)
+
+
 def _write_split_lists(out: Path, splits: Dict[str, List[ImageEntry]],
-                       stems: Dict[int, str]):
+                       stems: Dict[int, str], augmented=()):
     """Record which source image went where (useful for reproducibility)."""
     with open(out / "splits.txt", "w", encoding="utf-8") as f:
         for split_name, split_images in splits.items():
             for img in split_images:
                 f.write(f"{SPLIT_DIRS[split_name]}\t{stems[id(img)]}\t{img.path}\n")
+        for aug_stem, img in augmented:
+            f.write(f"{SPLIT_DIRS['train']}\t{aug_stem}\t{img.path}\taugmented\n")

@@ -1,15 +1,15 @@
 """
 Quality checks over a project's labels: empty images, tiny / degenerate /
-duplicate shapes, shapes outside the image, unknown and rare classes, and
-unreviewed proposals.
+duplicate shapes, shapes outside the image, unknown and rare classes,
+missing or invalid attribute values, and unreviewed proposals.
 """
 from collections import Counter
 from dataclasses import dataclass
 from typing import List, Optional
 
-from ..models import LabelStatus, KeypointAnnotation
+from ..models import LabelStatus, KeypointAnnotation, PolylineAnnotation, PointAnnotation
 from .measure import is_plotted
-from .shape_ops import iou, greedy_match
+from .shape_ops import greedy_match, similarity
 
 
 @dataclass
@@ -62,6 +62,40 @@ def _keypoint_issues(ann, schema, label: str, index: int, name: str, tol: float)
     return issues
 
 
+def _attribute_issues(ann, cls, label: str, index: int, name: str) -> List[Issue]:
+    """Required attributes without a value, and values that don't fit their definition."""
+    if cls is None:
+        return []
+    issues = []
+    values = getattr(ann, "attributes", None) or {}
+    for definition in cls.attributes:
+        value = values.get(definition.name)
+        if value is None or value == "":
+            if definition.required:
+                issues.append(Issue("Missing attribute", f"{label}: '{definition.name}' has no value",
+                                    index, name, ann.id))
+            continue
+        try:
+            definition.coerce(value)
+        except (ValueError, TypeError) as e:
+            issues.append(Issue("Invalid attribute", f"{label}: {e}", index, name, ann.id, "error"))
+    return issues
+
+
+def _overlap(a, b) -> float:
+    """IoU for areas; points and lines score by distance (see shape_ops.similarity)."""
+    return 0.0 if a is b else similarity(a, b)
+
+
+def _degenerate(ann) -> bool:
+    points = ann.outline()
+    if isinstance(ann, PointAnnotation):
+        return False
+    if isinstance(ann, PolylineAnnotation):
+        return len(points) < 2 or ann.length <= 0
+    return len(points) < 3 or ann.area <= 0
+
+
 def run_checks(project, settings: CheckSettings = CheckSettings()) -> List[Issue]:
     issues: List[Issue] = []
     class_ids = {c.id for c in project.classes}
@@ -85,10 +119,12 @@ def run_checks(project, settings: CheckSettings = CheckSettings()) -> List[Issue
             class_counts[ann.class_id] += 1
             points = ann.outline()
             label = f"{ann.class_name or ann.class_id}"
-            if len(points) < 3 or ann.area <= 0:
-                issues.append(Issue("Degenerate shape", f"{label}: no area", index, name, ann.id, "error"))
+            if _degenerate(ann):
+                what = "no length" if isinstance(ann, PolylineAnnotation) else "no area"
+                issues.append(Issue("Degenerate shape", f"{label}: {what}", index, name, ann.id, "error"))
                 continue
-            if ann.area < settings.min_area:
+            issues.extend(_attribute_issues(ann, project.get_class_by_id(ann.class_id), label, index, name))
+            if ann.area < settings.min_area and not isinstance(ann, (PolylineAnnotation, PointAnnotation)):
                 issues.append(Issue("Tiny shape", f"{label}: {ann.area:.1f} px²", index, name, ann.id))
             if ann.class_id not in class_ids:
                 issues.append(Issue("Unknown class", f"Class id {ann.class_id} is not in the project",
@@ -104,8 +140,7 @@ def run_checks(project, settings: CheckSettings = CheckSettings()) -> List[Issue
                                                index, name, tol))
 
         # Duplicates: same class, (almost) the same shape
-        for i, j, overlap in greedy_match(labels, labels, lambda a, b: 0.0 if a is b else iou(a, b),
-                                          settings.duplicate_iou):
+        for i, j, overlap in greedy_match(labels, labels, _overlap, settings.duplicate_iou):
             if i < j:
                 issues.append(Issue("Duplicate shape",
                                     f"{labels[i].class_name or labels[i].class_id}: two shapes overlap {overlap:.0%}",

@@ -80,8 +80,13 @@ class AnnotationPanel(QWidget):
             item = QTreeWidgetItem()
             
             # Type icon
-            if isinstance(ann, PolygonAnnotation):
-                type_str = f"Polygon ({ann.num_vertices}v)"
+            kind = type(ann).__name__
+            if kind == "PolylineAnnotation":
+                type_str = f"Line ({len(ann.points)}v)"
+            elif kind == "PointAnnotation":
+                type_str = "Point"
+            elif isinstance(ann, PolygonAnnotation):
+                type_str = f"Polygon ({ann.num_vertices}v" + (f", {len(ann.holes)} holes)" if ann.holes else ")")
             elif isinstance(ann, KeypointAnnotation):
                 type_str = f"Keypoints ({ann.num_labeled}/{len(ann.keypoints)})"
             elif isinstance(ann, OBBAnnotation):

@@ -16,12 +16,14 @@ class SplitDialog(QDialog):
     """
 
     def __init__(self, title: str, num_labeled: int, num_total: int,
-                 settings: SplitSettings, parent=None):
+                 settings: SplitSettings, parent=None, project=None):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.setMinimumWidth(360)
         self._num_labeled = num_labeled
         self._num_total = num_total
+        from ..io.dataset_split import proposals_hint
+        self._hint = proposals_hint(project) if project is not None else ""
 
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel("Split images and labels into training, validation and test sets:"))
@@ -59,6 +61,16 @@ class SplitDialog(QDialog):
         reset_row.addWidget(reset_btn)
         layout.addLayout(reset_row)
 
+        self._augment_row = None
+        if project is not None:
+            from .augment_dialog import AugmentRow
+            self._augment_row = AugmentRow(project, lambda: [img for img in project.images if img.labels],
+                                           self._n_train, self)
+            self._augment_row.check.toggled.connect(self._update_summary)
+            self._augment_row.configure_btn.clicked.connect(self._update_summary)
+            layout.addWidget(self._augment_row)
+            layout.addWidget(self._augment_row.summary)
+
         self._summary = QLabel()
         self._summary.setWordWrap(True)
         layout.addWidget(self._summary)
@@ -71,6 +83,10 @@ class SplitDialog(QDialog):
 
         self._update_summary()
 
+    def _n_train(self) -> int:
+        n = self._num_total if self._unlabeled_check.isChecked() else self._num_labeled
+        return split_counts(n, self.ratios)[0] if sum(self.ratios) == 100 else 0
+
     @property
     def ratios(self):
         return tuple(s.value() for s in self._spins)
@@ -81,6 +97,7 @@ class SplitDialog(QDialog):
             ratios=self.ratios,
             seed=self._seed_spin.value(),
             include_unlabeled=self._unlabeled_check.isChecked(),
+            augment=self._augment_row.augment() if self._augment_row else None,
         )
 
     def _reset(self):
@@ -101,11 +118,17 @@ class SplitDialog(QDialog):
             ok_button.setEnabled(False)
             return
         if n == 0:
-            self._summary.setText("<b style='color:#d9534f'>No annotated images to export.</b>")
+            self._summary.setText("<b style='color:#d9534f'>No annotated images to export.</b>"
+                                  + (f"<br>{self._hint}" if self._hint else ""))
             ok_button.setEnabled(False)
             return
 
         train, val, test = split_counts(n, self.ratios)
+        aug = self._augment_row.augment() if self._augment_row else None
+        extra = f" (+ {train * aug.copies} augmented)" if aug else ""
         self._summary.setText(
-            f"{n} images → <b>train {train}</b> · <b>val {val}</b> · <b>test {test}</b>")
+            f"{n} images → <b>train {train}{extra}</b> · <b>val {val}</b> · <b>test {test}</b>"
+            + (f"<br><span style='color:#c90'>{self._hint}</span>" if self._hint else ""))
+        if self._augment_row:
+            self._augment_row.refresh()
         ok_button.setEnabled(True)

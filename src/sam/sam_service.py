@@ -91,10 +91,56 @@ def contour_pixel_area(binary_mask: np.ndarray, contour: np.ndarray) -> int:
     return int(np.count_nonzero(region.astype(bool) & (binary_mask[y:y + h, x:x + w] > 0)))
 
 
+class Outline(list):
+    """
+    A polygon's outer ring (a list of (x, y)) that also carries its holes,
+    so code that only knows plain point lists keeps working. Build the
+    annotation with PolygonAnnotation(points=list(o), holes=o.holes).
+    """
+
+    def __init__(self, points=(), holes=None):
+        super().__init__(points)
+        self.holes: List[List[Tuple[float, float]]] = holes or []
+
+
+def holes_of(points) -> List[List[Tuple[float, float]]]:
+    return [list(h) for h in getattr(points, "holes", [])]
+
+
+def _simplify(contour, settings):
+    epsilon = settings.simplification_epsilon
+    simplified = cv2.approxPolyDP(contour, epsilon, True)
+    while len(simplified) > settings.max_vertices and epsilon < 20:
+        epsilon *= 1.5
+        simplified = cv2.approxPolyDP(contour, epsilon, True)
+    return simplified
+
+
+def _mask_holes(binary_mask: np.ndarray, contour, settings) -> List[List[Tuple[float, float]]]:
+    """Holes (background regions) inside one outer contour, at least min_area pixels each."""
+    x, y, w, h = cv2.boundingRect(contour)
+    filled = np.zeros((h, w), dtype=np.uint8)
+    cv2.drawContours(filled, [contour - np.array([x, y])], -1, 1, thickness=cv2.FILLED)
+    hole_mask = (filled > 0) & (binary_mask[y:y + h, x:x + w] == 0)
+    if not hole_mask.any():
+        return []
+    contours, _ = cv2.findContours(hole_mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    holes = []
+    for hole in contours:
+        if cv2.contourArea(hole) < settings.min_area:
+            continue
+        simplified = _simplify(hole, settings)
+        if len(simplified) >= 3:
+            holes.append([(px + x, py + y) for px, py in contour_to_points(simplified)])
+    return holes
+
+
 def mask_to_polygons_with_area(mask: np.ndarray, settings) -> List[Tuple[List[Tuple[float, float]], int]]:
     """
     Convert a mask to simplified polygons, one per connected outer region,
-    each paired with the exact number of mask pixels it encloses.
+    each paired with the exact number of mask pixels it encloses. Each
+    polygon is an Outline whose .holes lists holes of at least min_area
+    pixels (when settings.keep_holes is on).
     `settings` provides mask_threshold, min_area, simplification_epsilon, max_vertices.
     """
     results = []
@@ -104,6 +150,7 @@ def mask_to_polygons_with_area(mask: np.ndarray, settings) -> List[Tuple[List[Tu
     binary_mask = (mask > settings.mask_threshold).astype(np.uint8) * 255
 
     contours, _ = cv2.findContours(binary_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    keep_holes = getattr(settings, "keep_holes", True)
 
     for contour in contours:
         # Filter small contours
@@ -120,7 +167,8 @@ def mask_to_polygons_with_area(mask: np.ndarray, settings) -> List[Tuple[List[Tu
             simplified = cv2.approxPolyDP(contour, epsilon, True)
 
         if len(simplified) >= 3:
-            points = contour_to_points(simplified)
+            holes = _mask_holes(binary_mask, contour, settings) if keep_holes else []
+            points = Outline(contour_to_points(simplified), holes)
             results.append((points, contour_pixel_area(binary_mask, contour)))
 
     return results
@@ -136,6 +184,7 @@ class SamSettings:
     min_area: int = 100
     simplification_epsilon: float = 2.0
     max_vertices: int = 100
+    keep_holes: bool = True  # Holes of at least min_area pixels become polygon holes
     top_k_candidates: int = 3
     sam2_model_cfg: str = ""  # Optional override for SAM 2 YAML config
 

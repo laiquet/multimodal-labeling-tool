@@ -126,6 +126,30 @@ class YoloPanel(QWidget):
         poly_layout.addRow("Max Verts:", self._max_verts_spin)
         
         layout.addWidget(poly_group)
+
+        # Tiled inference (large images, small objects)
+        tile_group = QGroupBox("Tiles (small objects)")
+        tile_layout = QFormLayout(tile_group)
+        tile_layout.setSpacing(4)
+        self._tile_spin = QSpinBox()
+        self._tile_spin.setRange(0, 4096)
+        self._tile_spin.setSingleStep(64)
+        self._tile_spin.setSpecialValueText("off")
+        self._tile_spin.setSuffix(" px")
+        self._tile_spin.setToolTip("Run the model on overlapping tiles of this size and merge the results "
+                                   "(SAHI-style). Finds small objects in large images. 0 = off.")
+        self._tile_spin.valueChanged.connect(self._on_settings_changed)
+        tile_layout.addRow("Tile size:", self._tile_spin)
+        self._tile_overlap_spin = QDoubleSpinBox()
+        self._tile_overlap_spin.setRange(0.0, 0.5)
+        self._tile_overlap_spin.setSingleStep(0.05)
+        self._tile_overlap_spin.valueChanged.connect(self._on_settings_changed)
+        tile_layout.addRow("Overlap:", self._tile_overlap_spin)
+        self._tile_full_check = QCheckBox("Also the whole image")
+        self._tile_full_check.setToolTip("One extra pass on the full image, for objects larger than a tile")
+        self._tile_full_check.toggled.connect(self._on_settings_changed)
+        tile_layout.addRow("", self._tile_full_check)
+        layout.addWidget(tile_group)
         
         # Progress bar (hidden by default)
         self._progress_bar = QProgressBar()
@@ -168,6 +192,9 @@ class YoloPanel(QWidget):
         
         self._epsilon_spin.setValue(self._settings.simplification_epsilon)
         self._max_verts_spin.setValue(self._settings.max_vertices)
+        self._tile_spin.setValue(self._settings.tile_size)
+        self._tile_overlap_spin.setValue(self._settings.tile_overlap)
+        self._tile_full_check.setChecked(self._settings.tile_full_image)
     
     def _browse_weights(self):
         """Browse for weights file."""
@@ -188,6 +215,9 @@ class YoloPanel(QWidget):
         self._settings.output_type = self._output_combo.currentText()
         self._settings.simplification_epsilon = self._epsilon_spin.value()
         self._settings.max_vertices = self._max_verts_spin.value()
+        self._settings.tile_size = self._tile_spin.value()
+        self._settings.tile_overlap = self._tile_overlap_spin.value()
+        self._settings.tile_full_image = self._tile_full_check.isChecked()
         
         self.settings_changed.emit(self._settings)
     

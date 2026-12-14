@@ -31,8 +31,12 @@ from .commands import (
 from .io import shape_ops, tracking
 from .models import (
     PolygonAnnotation, BBoxAnnotation, OBBAnnotation, LabelStatus, AnnotationSource, ClassDefinition,
-    KeypointAnnotation, Keypoint,
+    KeypointAnnotation, Keypoint, PolylineAnnotation, PointAnnotation, image_scale,
 )
+from .models.attributes import current_annotator
+
+# Shapes drawn and stored on the canvas like polygons (scene.add_polygon / Create/DeletePolygonCommand)
+_POINT_SHAPES = (PolygonAnnotation, PolylineAnnotation, PointAnnotation)
 from .tools import ToolType
 
 MAX_RECENT = 10
@@ -75,6 +79,7 @@ class FeaturesMixin:
 
         # Review
         r = self.menuBar().addMenu("&Review")
+        self._review_menu = r
         self.menuBar().insertMenu(self._plot_menu.menuAction(), r)
         self._add_action(r, "Toggle Image Reviewed", self._toggle_reviewed, "M")
         self._add_action(r, "Accept Proposals && Next", self._accept_and_next, "Y")
@@ -93,6 +98,7 @@ class FeaturesMixin:
 
         # Measure
         m = self.menuBar().addMenu("&Measure")
+        self._measure_menu = m
         self.menuBar().insertMenu(self._sam_menu.menuAction(), m)
         self._add_action(m, "Calibrate Scale (Draw Known Distance)", lambda: self._set_tool(ToolType.CALIBRATE))
         self._add_action(m, "Set Scale...", self._set_scale_dialog)
@@ -152,13 +158,14 @@ class FeaturesMixin:
         """A project was opened or created."""
         if self._project:
             self._images_panel.set_images(self._project.images, self._project.current_image_index)
-            self._properties_panel.set_scale(self._project.mm_per_pixel)
+            self._properties_panel.set_scale(image_scale(self._project, self._project.current_image))
         else:
             self._images_panel.set_images([])
 
     def _on_image_loaded_features(self):
         image = self._project.current_image
         self._images_panel.set_current(self._project.current_image_index)
+        self._properties_panel.set_scale(image_scale(self._project, image))
         brush = self._tools[ToolType.BRUSH]
         brush.set_image_size(image.width, image.height)
         brush.set_target(None)
@@ -179,7 +186,7 @@ class FeaturesMixin:
     def _scene_add(self, ann):
         if isinstance(ann, OBBAnnotation):
             self._scene.add_obb(ann)
-        elif isinstance(ann, PolygonAnnotation):
+        elif isinstance(ann, _POINT_SHAPES):
             self._scene.add_polygon(ann)
         else:
             self._scene.add_bbox(ann)
@@ -187,7 +194,7 @@ class FeaturesMixin:
     def _scene_remove(self, ann):
         if isinstance(ann, OBBAnnotation):
             self._scene.remove_obb(ann.id)
-        elif isinstance(ann, PolygonAnnotation):
+        elif isinstance(ann, _POINT_SHAPES):
             self._scene.remove_polygon(ann.id)
         else:
             self._scene.remove_bbox(ann.id)
@@ -195,20 +202,20 @@ class FeaturesMixin:
     def _scene_update(self, ann):
         if isinstance(ann, OBBAnnotation):
             self._scene.update_obb(ann)
-        elif isinstance(ann, PolygonAnnotation):
+        elif isinstance(ann, _POINT_SHAPES):
             self._scene.update_polygon(ann)
         else:
             self._scene.update_bbox(ann)
 
     def _create_command(self, ann):
         cls = (CreateOBBCommand if isinstance(ann, OBBAnnotation) else
-               CreatePolygonCommand if isinstance(ann, PolygonAnnotation) else
+               CreatePolygonCommand if isinstance(ann, _POINT_SHAPES) else
                CreateKeypointsCommand if isinstance(ann, KeypointAnnotation) else CreateBBoxCommand)
         return cls(ann, self._handle_command)
 
     def _delete_command(self, ann):
         cls = (DeleteOBBCommand if isinstance(ann, OBBAnnotation) else
-               DeletePolygonCommand if isinstance(ann, PolygonAnnotation) else
+               DeletePolygonCommand if isinstance(ann, _POINT_SHAPES) else
                DeleteKeypointsCommand if isinstance(ann, KeypointAnnotation) else DeleteBBoxCommand)
         return cls(ann, self._handle_command)
 
@@ -233,6 +240,10 @@ class FeaturesMixin:
             geom = (ann.x, ann.y, ann.width, ann.height, ann.keypoints_snapshot(), ann.auto_box)
         elif isinstance(ann, BBoxAnnotation):
             geom = (ann.x, ann.y, ann.width, ann.height)
+        elif isinstance(ann, PointAnnotation):
+            geom = (ann.x, ann.y)
+        elif isinstance(ann, PolygonAnnotation):
+            geom = (list(ann.points), [list(h) for h in ann.holes])
         else:
             geom = list(ann.points)
         return {"geom": geom, "mask_area": ann.mask_area}
@@ -244,6 +255,11 @@ class FeaturesMixin:
             ann.restore_keypoints(keypoints)
         elif isinstance(ann, BBoxAnnotation):
             ann.x, ann.y, ann.width, ann.height = snapshot["geom"]
+        elif isinstance(ann, PointAnnotation):
+            ann.x, ann.y = snapshot["geom"]
+        elif isinstance(ann, PolygonAnnotation) and isinstance(snapshot["geom"], tuple):
+            points, holes = snapshot["geom"]
+            ann.points, ann.holes = list(points), [list(h) for h in holes]
         else:
             ann.points = list(snapshot["geom"])
         ann.mask_area = snapshot["mask_area"]
@@ -323,6 +339,9 @@ class FeaturesMixin:
         ann = self._selected_annotation()
         if ann is None:
             self._update_status("Select a shape first")
+            return
+        if isinstance(ann, PointAnnotation):
+            self._update_status("A point can't be converted to another shape")
             return
         new = convert(ann)
         if type(new) is type(ann):
@@ -418,6 +437,7 @@ class FeaturesMixin:
             return
         image = self._project.current_image
         image.reviewed = not image.reviewed
+        image.reviewed_by = current_annotator() if image.reviewed else ""
         image.dirty = True
         self._update_save_state(clean=False)
         self._images_panel.refresh()
@@ -433,6 +453,7 @@ class FeaturesMixin:
             cmd_cls = AcceptAllProposalsCommand if accept else RejectAllProposalsCommand
             self._undo_stack.push(cmd_cls(proposals, self._handle_proposal_command))
         image.reviewed = True
+        image.reviewed_by = current_annotator()
         image.dirty = True
         self._update_save_state(clean=False)
         self._images_panel.refresh()
@@ -469,6 +490,7 @@ class FeaturesMixin:
         dialog = AgreementDialog(self._project, self)
         dialog.setAttribute(Qt.WA_DeleteOnClose)
         dialog.image_activated.connect(self._go_to_image)
+        dialog.merge_requested.connect(self._merge_consensus)
         dialog.show()
 
     def _show_stats(self):
@@ -513,7 +535,8 @@ class FeaturesMixin:
                           label_status=LabelStatus.PROPOSED, confidence=p.get("confidence"),
                           model_name=model_name, mask_area=p.get("mask_area"), track_id=track_id)
             if p["shape"] == "polygon":
-                ann = PolygonAnnotation(points=list(p["points"]), **fields)
+                holes = [list(h) for h in getattr(p["points"], "holes", None) or p.get("holes") or []]
+                ann = PolygonAnnotation(points=list(p["points"]), holes=holes, **fields)
             elif p["shape"] == "keypoints":
                 x, y, w, h = p["bbox"]
                 ann = KeypointAnnotation(x=x, y=y, width=w, height=h, auto_box=False,
@@ -522,6 +545,7 @@ class FeaturesMixin:
             else:
                 x, y, w, h = p["bbox"]
                 ann = BBoxAnnotation(x=x, y=y, width=w, height=h, **fields)
+            self._apply_attribute_defaults(ann)
             image.add_annotation(ann)
             if is_current:
                 self._scene_add(ann)
@@ -637,6 +661,7 @@ class FeaturesMixin:
             return
         from .widgets.train_dialog import TrainDialog
         dialog = TrainDialog(self._project, self._yolo_panel.set_weights_path, self)
+        dialog.classify_requested.connect(self._show_tag_predict)
         dialog.exec()
 
     # ------------------------------------------------------------------
@@ -708,7 +733,20 @@ class FeaturesMixin:
             f"The line is {pixels:.1f} px long.\nHow long is it in reality (mm)?",
             10.0, 0.0001, 1e6, 4)
         if ok and mm > 0:
-            self._apply_scale(mm / pixels)
+            image_only = False
+            if len(self._project.images) > 1:
+                box = QMessageBox(QMessageBox.Question, "Calibrate Scale",
+                                  f"Scale: {mm / pixels:.5f} mm per pixel. Use it for:", parent=self)
+                all_btn = box.addButton("All Images", QMessageBox.AcceptRole)
+                one_btn = box.addButton("This Image Only", QMessageBox.AcceptRole)
+                box.addButton(QMessageBox.Cancel)
+                box.setDefaultButton(all_btn)
+                box.exec()
+                if box.clickedButton() not in (all_btn, one_btn):
+                    self._set_tool(ToolType.SELECT)
+                    return
+                image_only = box.clickedButton() is one_btn
+            self._apply_scale(mm / pixels, image_only=image_only)
         self._set_tool(ToolType.SELECT)
 
     def _set_scale_dialog(self):
@@ -719,18 +757,30 @@ class FeaturesMixin:
         if ok:
             self._apply_scale(value)
 
-    def _apply_scale(self, mm_per_pixel: float):
+    def _apply_scale(self, mm_per_pixel: float, image_only: bool = False):
+        """Set the project's scale, or (image_only) the current image's own scale; undoable."""
         if not self._project:
             return
-        self._project.mm_per_pixel = mm_per_pixel
-        if self._project.current_image:
-            self._project.current_image.dirty = True
-        self._properties_panel.set_scale(mm_per_pixel)
-        self._update_save_state(clean=False)
+        image = self._project.current_image
+        if image_only and image is None:
+            return
+        target = image if image_only else self._project
+        before, after = target.mm_per_pixel, (mm_per_pixel or (None if image_only else 0.0))
+
+        def apply(value, target=target):
+            target.mm_per_pixel = value
+            if target is not self._project:
+                target.dirty = True
+            self._properties_panel.set_scale(image_scale(self._project, self._project.current_image))
+            self._update_save_state(clean=False)
+        from .commands import SetValueCommand
+        self._undo_stack.push(SetValueCommand("Set scale", apply, before, after, project_wide=not image_only))
+        where = "this image" if image_only else "the project"
         if mm_per_pixel > 0:
-            self._update_status(f"Scale: {mm_per_pixel:.5f} mm per pixel ({1 / mm_per_pixel:.2f} px per mm)")
+            self._update_status(f"Scale for {where}: {mm_per_pixel:.5f} mm per pixel "
+                                f"({1 / mm_per_pixel:.2f} px per mm)")
         else:
-            self._update_status("Scale cleared: sizes in pixels")
+            self._update_status(f"Scale cleared for {where}")
 
     # ------------------------------------------------------------------
     # Recent projects and dark mode

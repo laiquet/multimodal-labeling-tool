@@ -1,10 +1,11 @@
 """
 Class definition model.
 """
-from dataclasses import dataclass
-from typing import Optional
+from dataclasses import dataclass, field
+from typing import List, Optional
 import colorsys
 
+from .attributes import AttributeDef
 from .keypoints import KeypointSchema
 
 
@@ -26,6 +27,11 @@ class ClassDefinition:
     description: str = ""
     # Keypoints this class has (pose / landmarks); None = no keypoints
     keypoints: Optional[KeypointSchema] = None
+    # Typed attributes its annotations carry (occluded, side, quality...)
+    attributes: List[AttributeDef] = field(default_factory=list)
+
+    def attribute(self, name: str) -> Optional[AttributeDef]:
+        return next((a for a in self.attributes if a.name == name), None)
 
     def __post_init__(self):
         if not self.color:

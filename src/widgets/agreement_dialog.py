@@ -19,6 +19,7 @@ from ..io.agreement import compare, report_rows, REPORT_COLUMNS
 
 class AgreementDialog(QDialog):
     image_activated = Signal(int)  # Project image index
+    merge_requested = Signal(object, float)  # B's labels {image name: annotations}, match IoU
 
     def __init__(self, project=None, parent=None):
         super().__init__(parent)
@@ -78,6 +79,13 @@ class AgreementDialog(QDialog):
         self._hint = QLabel("Double-click an image to open it." if project else "")
         buttons.addWidget(self._hint)
         buttons.addStretch()
+        self._merge_btn = QPushButton("Merge B into the Project...")
+        self._merge_btn.setToolTip(
+            "Consensus: keep the project's labels (A); add B's objects that A lacks, and B's version of\n"
+            "objects the two disagree on, as proposals to accept or reject; tag images with disagreements.")
+        self._merge_btn.setEnabled(False)
+        self._merge_btn.clicked.connect(self._merge)
+        buttons.addWidget(self._merge_btn)
         self._export_btn = QPushButton("Export CSV...")
         self._export_btn.setEnabled(False)
         self._export_btn.clicked.connect(self._export)
@@ -162,6 +170,7 @@ class AgreementDialog(QDialog):
             labels_a = self._load_folder(images, a_dir)
             self._name_to_index = {}
         labels_b = self._load_folder(images, b_dir)
+        self._labels_b = labels_b
         # Only images at least one annotator labelled
         names = set(labels_a) | set(labels_b)
         labels_a = {n: labels_a.get(n, []) for n in names}
@@ -186,6 +195,16 @@ class AgreementDialog(QDialog):
                 self._table.setItem(i, j, item)
         self._table.setSortingEnabled(True)
         self._export_btn.setEnabled(bool(rows))
+        self._merge_btn.setEnabled(self._a_combo.currentData() == "project" and bool(labels_b))
+
+    def _merge(self):
+        if QMessageBox.question(
+                self, "Merge Annotators",
+                f"Merge annotator B's labels into the project ({len(self._labels_b)} image(s))?\n\n"
+                "Your labels stay. B's extra objects and B's version of disagreeing objects are added as "
+                "proposals, and images with disagreements get the tag 'needs-consensus'. Edit → Undo "
+                "reverses it.", QMessageBox.Yes | QMessageBox.No) == QMessageBox.Yes:
+            self.merge_requested.emit(self._labels_b, self._iou.value())
 
     def _on_double_click(self, row: int, _col: int):
         name = self._table.item(row, 0).text()

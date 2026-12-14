@@ -2,6 +2,10 @@
 Train YOLO dialog: export the project as a train/val/test dataset, train an
 Ultralytics YOLO model in a separate process, and hand the result back for
 auto-labelling.
+
+Retrain & Propose (the labelling loop): fine-tune from the model in use on
+the reviewed labels, then the main window proposes labels for the images
+that have none yet (propose_requested).
 """
 import csv
 import re
@@ -10,12 +14,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import QProcess, QProcessEnvironment, Qt, QTimer
+from PySide6.QtCore import QProcess, QProcessEnvironment, Qt, QTimer, Signal
 from PySide6.QtGui import QTextCursor, QFont
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QComboBox, QLineEdit, QPushButton,
     QSpinBox, QPlainTextEdit, QLabel, QFileDialog, QMessageBox, QProgressDialog, QApplication,
-    QTabWidget, QWidget, QProgressBar,
+    QTabWidget, QWidget, QProgressBar, QCheckBox,
 )
 
 from ..io.dataset_split import SplitSettings, export_split, ExportCancelled, exportable_images
@@ -27,14 +31,30 @@ TASKS = {  # task -> (label, export format, default starting weights)
     "detect": ("Detection (boxes)", "detect", "yolo11n.pt"),
     "obb": ("Oriented boxes", "obb", "yolo11n-obb.pt"),
     "pose": ("Pose / keypoints", "pose", "yolo11n-pose.pt"),
+    "classify": ("Classification (image tags)", "classify", "yolo11n-cls.pt"),
 }
 
 
+def reviewed_subset(project):
+    """A shallow copy of the project with only the images marked reviewed."""
+    import copy
+    subset = copy.copy(project)
+    subset.images = [img for img in project.images if img.reviewed]
+    return subset
+
+
 class TrainDialog(QDialog):
-    def __init__(self, project, use_weights: Callable[[str], None], parent=None):
-        """use_weights(path): called when the user picks the trained model for auto-labelling."""
+    propose_requested = Signal(str)  # Trained weights: propose labels on the unlabelled images
+    classify_requested = Signal(str)  # Trained classifier: suggest tags for the other images
+
+    def __init__(self, project, use_weights: Callable[[str], None], parent=None, retrain_from: str = ""):
+        """
+        use_weights(path): called when the user picks the trained model for auto-labelling.
+        retrain_from: weights to fine-tune (Retrain & Propose); sets up the loop's defaults.
+        """
         super().__init__(parent)
-        self.setWindowTitle("Train YOLO")
+        self.setWindowTitle("Retrain && Propose" if retrain_from else "Train YOLO")
+        self._retrain_from = retrain_from
         self.resize(1000, 820)
         self._project = project
         self._use_weights = use_weights
@@ -90,6 +110,16 @@ class TrainDialog(QDialog):
         out_btn.clicked.connect(self._browse_out)
         out_row.addWidget(out_btn)
         form.addRow("Output folder:", out_row)
+        self._reviewed_only = QCheckBox("Only images marked reviewed")
+        self._reviewed_only.setToolTip("Train on labels someone checked (Review → Toggle Image Reviewed)")
+        self._reviewed_only.toggled.connect(self._task_changed)
+        form.addRow("", self._reviewed_only)
+        self._propose_check = QCheckBox("When done: use the model and propose labels on images without labels")
+        form.addRow("", self._propose_check)
+        from .augment_dialog import AugmentRow
+        self._augment_row = AugmentRow(project, self._augment_images, self._n_train, self)
+        form.addRow("Augmentation:", self._augment_row)
+        form.addRow("", self._augment_row.summary)
         layout.addLayout(form)
 
         self._progress = QProgressBar()
@@ -142,21 +172,95 @@ class TrainDialog(QDialog):
         close_btn.clicked.connect(self.close)
         buttons.addWidget(close_btn)
         layout.addLayout(buttons)
+        if retrain_from:
+            self._epochs.setValue(30)
+            self._reviewed_only.setChecked(any(img.reviewed for img in project.images))
+            self._propose_check.setChecked(True)
         self._task_changed()
+
+    def _augment_images(self):
+        project = self._training_project()
+        if self._task_combo.currentData() == "classify":
+            from ..io.tag_classifier import classification_images
+            return [project.images[i] for i, _ in classification_images(project)]
+        return exportable_images(project, include_unlabeled=False, fmt=TASKS[self._task_combo.currentData()][1])
+
+    def _n_train(self) -> int:
+        n = len(self._augment_images())
+        if self._task_combo.currentData() == "classify":
+            return n - int(round(n * 0.2))
+        from ..io.dataset_split import split_counts
+        return split_counts(n, SplitSettings().ratios)[0]
+
+    def _training_project(self):
+        return reviewed_subset(self._project) if self._reviewed_only.isChecked() else self._project
 
     def _task_changed(self):
         task = self._task_combo.currentData()
-        self._model_edit.setText(TASKS[task][2])
-        n = len(exportable_images(self._project, include_unlabeled=False, fmt=TASKS[task][1]))
+        if hasattr(self, "_augment_row"):
+            self._augment_row.refresh()
+        if task == "classify":
+            self._task_changed_classify()
+            return
+        if self._imgsz.value() == 224:
+            self._imgsz.setValue(640)
+        self._propose_check.setText("When done: use the model and propose labels on images without labels")
+        self._model_edit.setText(self._retrain_from or TASKS[task][2])
+        n = len(exportable_images(self._training_project(), include_unlabeled=False, fmt=TASKS[task][1]))
         what = "keypoint instances" if task == "pose" else "labels"
         text = (f"Trains on the {n} image(s) with {what} in this project "
                 "(70% train / 20% validation / 10% test). Proposals that weren't accepted are left out.")
         if task == "pose":
             text += (" Keypoints are exported as x, y, visibility; every keypoint class needs the same "
                      "number of keypoints.")
+        from ..io.dataset_split import proposals_hint
+        hint = proposals_hint(self._training_project())
+        if hint:
+            text += "\n\n" + hint
         self._intro.setText(text)
         if self._process is None or self._process.state() == QProcess.NotRunning:
             self._start_btn.setEnabled(n > 0)
+
+    def _task_changed_classify(self):
+        from ..io.tag_classifier import classification_images
+        self._model_edit.setText(TASKS["classify"][2])
+        if self._imgsz.value() == 640:
+            self._imgsz.setValue(224)
+        self._propose_check.setText("When done: suggest tags for the images without one")
+        items = classification_images(self._training_project())
+        tags = sorted({t for _, t in items})
+        self._intro.setText(
+            f"Trains an image classifier on the {len(items)} image(s) that carry exactly one tag "
+            f"({len(tags)} tag(s): {', '.join(tags[:8])}{'...' if len(tags) > 8 else ''}). "
+            "80% train / 20% validation per tag. Tag images with the Tags panel first; at least two "
+            "tags are needed.")
+        if self._process is None or self._process.state() == QProcess.NotRunning:
+            self._start_btn.setEnabled(len(tags) >= 2)
+
+    def _export_classify(self, project, dataset_dir: Path) -> bool:
+        from ..io.tag_classifier import ExportCancelled as ClsCancelled, export_classification
+        progress = QProgressDialog("Exporting dataset...", "Cancel", 0, len(project.images), self)
+        progress.setWindowModality(Qt.WindowModal)
+
+        def on_progress(done, total):
+            progress.setMaximum(total)
+            progress.setValue(done)
+            QApplication.processEvents()
+            return not progress.wasCanceled()
+
+        try:
+            result = export_classification(project, str(dataset_dir), on_progress=on_progress,
+                                           augment=self._augment_row.augment())
+        except ClsCancelled:
+            return False
+        except Exception as e:
+            QMessageBox.warning(self, "Train YOLO", f"Dataset export failed:\n{e}")
+            return False
+        finally:
+            progress.close()
+        self._append(f"Dataset: {dataset_dir}  (train {result.train}, val {result.val}; "
+                     f"classes: {', '.join(result.classes)})\n")
+        return True
 
     def _browse_model(self):
         path, _ = QFileDialog.getOpenFileName(self, "Starting Weights", "", "Model Files (*.pt)")
@@ -180,7 +284,13 @@ class TrainDialog(QDialog):
         dataset_dir = out / f"dataset_{run_name}"
 
         # 1. Export the dataset
-        images = exportable_images(self._project, include_unlabeled=False, fmt=TASKS[task][1])
+        project = self._training_project()
+        if task == "classify":
+            if not self._export_classify(project, dataset_dir):
+                return
+            self._launch(task, dataset_dir, dataset_dir, out, run_name)
+            return
+        images = exportable_images(project, include_unlabeled=False, fmt=TASKS[task][1])
         progress = QProgressDialog("Exporting dataset...", "Cancel", 0, len(images), self)
         progress.setWindowModality(Qt.WindowModal)
 
@@ -190,7 +300,8 @@ class TrainDialog(QDialog):
             return not progress.wasCanceled()
 
         try:
-            counts = export_split(self._project, str(dataset_dir), TASKS[task][1], SplitSettings(), on_progress)
+            counts = export_split(project, str(dataset_dir), TASKS[task][1],
+                                  SplitSettings(augment=self._augment_row.augment()), on_progress)
         except ExportCancelled:
             return
         except Exception as e:
@@ -198,12 +309,18 @@ class TrainDialog(QDialog):
             return
         finally:
             progress.close()
+        if counts.get("augmented"):
+            self._append(f"Augmented: {counts['augmented']} extra training images "
+                         f"({self._augment_row.augment().summary()})\n")
         self._append(f"Dataset: {dataset_dir}  (train {counts.get('train', 0)}, "
                      f"val {counts.get('val', 0)}, test {counts.get('test', 0)})\n")
+        self._launch(task, dataset_dir, dataset_dir / "data.yaml", out, run_name)
 
+    def _launch(self, task: str, dataset_dir: Path, data: Path, out: Path, run_name: str):
         # 2. Train in a separate process so a crash can't take the app down
+        self._trained_task = task
         args = ["-u", "-m", "src.training.train_runner",
-                "--data", str(dataset_dir / "data.yaml"), "--model", self._model_edit.text().strip(),
+                "--data", str(data), "--model", self._model_edit.text().strip(),
                 "--epochs", str(self._epochs.value()), "--imgsz", str(self._imgsz.value()),
                 "--batch", str(self._batch.value()), "--device", self._device.currentText(),
                 "--project", str(out), "--name", run_name]
@@ -249,6 +366,15 @@ class TrainDialog(QDialog):
         if self._best_weights and Path(self._best_weights).exists():
             self._append(f"\nTraining finished. Model: {self._best_weights}\n")
             self._use_btn.setEnabled(True)
+            if getattr(self, "_trained_task", "") == "classify":
+                self._use_btn.setText("Suggest Tags with this Model")
+                if self._propose_check.isChecked():
+                    self._append("Suggesting tags for the images without one...\n")
+                    self.classify_requested.emit(self._best_weights)
+            elif self._propose_check.isChecked():
+                self._use_weights(self._best_weights)
+                self._append("Proposing labels on the images without labels...\n")
+                self.propose_requested.emit(self._best_weights)
         else:
             self._append(f"\nTraining stopped (exit code {exit_code}).\n")
 
@@ -315,6 +441,9 @@ class TrainDialog(QDialog):
             self._process.kill()
 
     def _use(self):
+        if getattr(self, "_trained_task", "") == "classify":
+            self.classify_requested.emit(self._best_weights)
+            return
         self._use_weights(self._best_weights)
         QMessageBox.information(self, "Train YOLO",
                                 "The YOLO panel now uses the trained model. Use YOLO predict or "

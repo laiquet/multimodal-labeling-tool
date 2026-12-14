@@ -484,3 +484,25 @@ class DeleteClassCommand(QUndoCommand):
             img.dirty = True
         self.project.classes.insert(min(self.class_index, len(self.project.classes)), self.class_def)
         self.apply_callback()
+
+
+class SetValueCommand(QUndoCommand):
+    """
+    Generic undoable change: apply(after) on redo, apply(before) on undo.
+    For attribute values, image tags, class attribute definitions, scales...
+    project_wide=True for changes not tied to the current image.
+    """
+
+    def __init__(self, text: str, apply: Callable, before, after, project_wide: bool = False):
+        super().__init__(text)
+        self.apply = apply
+        self.before = before
+        self.after = after
+        if project_wide:
+            self.project_wide = True
+
+    def redo(self):
+        self.apply(self.after)
+
+    def undo(self):
+        self.apply(self.before)

@@ -20,6 +20,7 @@ from ..models import (
     Project, ImageEntry, PolygonAnnotation, BBoxAnnotation, OBBAnnotation,
     ClassDefinition, AnnotationSource, LabelStatus,
     Keypoint, KeypointSchema, KeypointAnnotation,
+    PolylineAnnotation, PointAnnotation, AttributeDef,
 )
 
 log = logging.getLogger(__name__)
@@ -194,6 +195,7 @@ class ProjectIO:
             "modified_at": project.modified_at,
             "current_image_index": project.current_image_index,
             "classes": [cls._serialize_class(c) for c in project.classes],
+            "tag_definitions": list(project.tag_definitions),
             "images": [cls._serialize_image(img, base_dir) for img in project.images],
             "settings": {
                 "autosave_enabled": project.autosave_enabled,
@@ -204,6 +206,7 @@ class ProjectIO:
                 "sam_min_area": project.sam_min_area,
                 "sam_simplification_epsilon": project.sam_simplification_epsilon,
                 "sam_max_vertices": project.sam_max_vertices,
+                "sam_keep_holes": project.sam_keep_holes,
                 "sam_top_k_candidates": project.sam_top_k_candidates,
                 "mm_per_pixel": project.mm_per_pixel,
             }
@@ -244,8 +247,15 @@ class ProjectIO:
         project.sam_min_area = settings.get("sam_min_area", 100)
         project.sam_simplification_epsilon = settings.get("sam_simplification_epsilon", 2.0)
         project.sam_max_vertices = settings.get("sam_max_vertices", 100)
+        project.sam_keep_holes = bool(settings.get("sam_keep_holes", True))
         project.sam_top_k_candidates = settings.get("sam_top_k_candidates", 3)
         project.mm_per_pixel = settings.get("mm_per_pixel", 0.0) or 0.0
+        project.tag_definitions = [str(t) for t in data.get("tag_definitions", [])]
+        # Tags used on images but missing from the list (hand-edited file) are added
+        for img in project.images:
+            for t in img.tags:
+                if t not in project.tag_definitions:
+                    project.tag_definitions.append(t)
 
         if _version_tuple(data.get("version", "1.0")) < (1, 1):
             cls._migrate_exif_orientation(project)
@@ -298,6 +308,8 @@ class ProjectIO:
         }
         if class_def.keypoints is not None:
             data["keypoints"] = class_def.keypoints.to_dict()
+        if class_def.attributes:
+            data["attributes"] = [a.to_dict() for a in class_def.attributes]
         return data
 
     @classmethod
@@ -310,6 +322,7 @@ class ProjectIO:
             hotkey=data.get("hotkey"),
             description=data.get("description", ""),
             keypoints=KeypointSchema.from_dict(keypoints) if keypoints else None,
+            attributes=[AttributeDef.from_dict(a) for a in data.get("attributes", [])],
         )
 
     @staticmethod
@@ -349,6 +362,10 @@ class ProjectIO:
             "height": image.height,
             "labeled": image.labeled,
             "reviewed": image.reviewed,
+            "reviewed_by": image.reviewed_by,
+            "tags": list(image.tags),
+            "assigned_to": image.assigned_to,
+            "mm_per_pixel": image.mm_per_pixel,
             "annotations": [
                 cls._serialize_annotation(ann) for ann in image.annotations
             ],
@@ -364,6 +381,10 @@ class ProjectIO:
             height=data.get("height", 0),
             labeled=data.get("labeled", False),
             reviewed=data.get("reviewed", False),
+            reviewed_by=data.get("reviewed_by", ""),
+            tags=[str(t) for t in data.get("tags", [])],
+            assigned_to=str(data.get("assigned_to") or ""),
+            mm_per_pixel=data.get("mm_per_pixel") or None,
         )
         for i, ann in enumerate(data.get("annotations", [])):
             try:
@@ -395,11 +416,23 @@ class ProjectIO:
             "model_name": ann.model_name,
             "weights_hash": ann.weights_hash,
             "inference_settings": ann.inference_settings,
+            "attributes": ann.attributes,
+            "created_by": ann.created_by,
+            "reviewed_by": ann.reviewed_by,
         }
 
         if isinstance(ann, PolygonAnnotation):
             base["type"] = "polygon"
             base["points"] = ann.points
+            if ann.holes:
+                base["holes"] = ann.holes
+        elif isinstance(ann, PolylineAnnotation):
+            base["type"] = "polyline"
+            base["points"] = ann.points
+        elif isinstance(ann, PointAnnotation):
+            base["type"] = "point"
+            base["x"] = ann.x
+            base["y"] = ann.y
         elif isinstance(ann, OBBAnnotation):
             base["type"] = "obb"
             base["points"] = ann.points
@@ -441,10 +474,21 @@ class ProjectIO:
             model_name=data.get("model_name", ""),
             weights_hash=data.get("weights_hash", ""),
             inference_settings=data.get("inference_settings") or {},
+            attributes=dict(data.get("attributes") or {}),
+            created_by=data.get("created_by", ""),
+            reviewed_by=data.get("reviewed_by", ""),
         )
         kind = data.get("type")
+
+        def pts(values):
+            return [(float(x), float(y)) for x, y in values]
         if kind == "polygon":
-            return PolygonAnnotation(points=[(float(x), float(y)) for x, y in data["points"]], **common)
+            return PolygonAnnotation(points=pts(data["points"]),
+                                     holes=[pts(h) for h in data.get("holes", [])], **common)
+        if kind == "polyline":
+            return PolylineAnnotation(points=pts(data["points"]), **common)
+        if kind == "point":
+            return PointAnnotation(x=float(data["x"]), y=float(data["y"]), **common)
         if kind == "obb":
             return OBBAnnotation(points=[(float(x), float(y)) for x, y in data["points"]], **common)
         box = dict(x=float(data["x"]), y=float(data["y"]),

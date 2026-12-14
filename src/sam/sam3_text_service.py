@@ -31,7 +31,11 @@ class Sam3TextSettings:
     min_area: int = 100
     simplification_epsilon: float = 2.0
     max_vertices: int = 100
+    keep_holes: bool = True
     top_k_candidates: int = 3  # Candidates shown by the Smart (SAM 3) point/box tool
+    # Text prompts on large images: run on overlapping tiles of this size (0 = whole image)
+    tile_size: int = 0
+    tile_overlap: float = 0.2
 
 
 class Sam3TextService:
@@ -211,6 +215,91 @@ class Sam3TextService:
             traceback.print_exc()
             return None, None, None, None
     
+    def predict_polygons(self, image_path: str, text_prompts: List[str]) -> list:
+        """
+        Text-prompted objects as prediction dicts (shape "polygon", points with
+        .holes, mask_area, class_name = the prompt, confidence). With
+        settings.tile_size the image is cut into overlapping tiles (plus one
+        pass on the whole image for large objects) and the parts are merged,
+        which finds small objects in large images.
+        """
+        s = self.settings
+        if s.tile_size > 0:
+            from ..io.image_io import imread
+            from ..io.tiling import tile_grid
+            image = imread(image_path)
+            if image is not None:
+                image = _as_bgr8(image)
+                h, w = image.shape[:2]
+                if len(tile_grid(w, h, s.tile_size, s.tile_overlap)) > 1:
+                    return self._predict_polygons_tiled(image, image_path, text_prompts)
+        if not self.set_image(image_path):
+            return []
+        return [_as_dict(p) for p in self._current_predictions(text_prompts)]
+
+    def _current_predictions(self, text_prompts: List[str]) -> list:
+        """TiledPrediction per mask of the image set in the predictor (largest part of each mask)."""
+        from ..io.tiling import TiledPrediction
+        masks, _, labels, scores = self.predict_text_scored(text_prompts)
+        if masks is None:
+            return []
+        out = []
+        for i, mask in enumerate(masks):
+            polygons = self.mask_to_polygons_with_area(mask)
+            if not polygons:
+                continue
+            points, pixels = max(polygons, key=lambda p: p[1])
+            xs, ys = [p[0] for p in points], [p[1] for p in points]
+            label = labels[i] if labels and i < len(labels) else text_prompts[0]
+            pred = TiledPrediction(
+                class_id=text_prompts.index(label) if label in text_prompts else 0,
+                confidence=float(scores[i]) if scores is not None and i < len(scores) else 1.0,
+                bbox=(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)),
+                polygon=points, class_name=label)
+            pred.mask_area = pixels
+            pred.holes = [list(h) for h in getattr(points, "holes", None) or []]
+            pred.had_score = scores is not None and i < len(scores)
+            out.append(pred)
+        return out
+
+    def _predict_polygons_tiled(self, image: np.ndarray, image_path: str, text_prompts: List[str]) -> list:
+        from ..io.tiling import merge_predictions, shift_prediction, tile_grid
+        if not self.is_loaded:
+            return []
+        s = self.settings
+        h, w = image.shape[:2]
+        preds = []
+        try:
+            for x0, y0, x1, y1 in tile_grid(w, h, s.tile_size, s.tile_overlap):
+                self._predictor.set_image(np.ascontiguousarray(image[y0:y1, x0:x1]))
+                self._current_image_path = image_path
+                for pred in self._current_predictions(text_prompts):
+                    shift_prediction(pred, x0, y0)
+                    pred.holes = [[(x + x0, y + y0) for x, y in hole] for hole in pred.holes]
+                    preds.append(pred)
+            # Whole image too, for objects larger than a tile
+            self._predictor.set_image(image)
+            preds.extend(self._current_predictions(text_prompts))
+        finally:
+            self._current_image_path = None  # The predictor holds a tile now: set the image again before reuse
+        before = {id(p): p.bbox for p in preds}
+        whole = list(preds)  # merge_predictions grows boxes in place; `before` keeps the originals
+        merged = merge_predictions(preds, match=0.6)
+        out = []
+        for p in merged:
+            if p.bbox != before[id(p)]:
+                # Grown from parts cut by tile edges. If some tile (or the whole-image pass) saw the
+                # complete object, use that: its outline, holes and pixel count are exact.
+                full = max((q for q in whole if q.class_id == p.class_id and q.bbox == before[id(q)]
+                            and _box_iou(q.bbox, p.bbox) >= 0.9),
+                           key=lambda q: _box_iou(q.bbox, p.bbox), default=None)
+                if full is not None:
+                    p = full
+                else:
+                    p.mask_area, p.holes = None, []
+            out.append(_as_dict(p))
+        return out
+
     def mask_to_polygons(self, mask: np.ndarray) -> List[List[Tuple[float, float]]]:
         """
         Convert binary mask to polygon(s).
@@ -239,3 +328,32 @@ class Sam3TextService:
         except Exception:
             pass
         return "CPU"
+
+
+def _as_bgr8(image: np.ndarray) -> np.ndarray:
+    import cv2
+    if image.ndim == 2:
+        image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+    elif image.shape[2] == 4:
+        image = cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
+    if image.dtype != np.uint8:
+        image = cv2.normalize(image, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
+    return np.ascontiguousarray(image)
+
+
+def _box_iou(a, b) -> float:
+    ax1, ay1, bx1, by1 = a[0] + a[2], a[1] + a[3], b[0] + b[2], b[1] + b[3]
+    iw = max(0.0, min(ax1, bx1) - max(a[0], b[0]))
+    ih = max(0.0, min(ay1, by1) - max(a[1], b[1]))
+    inter = iw * ih
+    union = a[2] * a[3] + b[2] * b[3] - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _as_dict(pred) -> dict:
+    from .sam_service import Outline
+    points = Outline([tuple(p) for p in pred.polygon])
+    points.holes = list(getattr(pred, "holes", None) or [])
+    return dict(shape="polygon", points=points, holes=points.holes, mask_area=getattr(pred, "mask_area", None),
+                bbox=tuple(pred.bbox), class_id=-1, class_name=pred.class_name,
+                confidence=pred.confidence if getattr(pred, "had_score", True) else None)
