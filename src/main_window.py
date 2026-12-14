@@ -18,10 +18,14 @@ from typing import Optional
 from .canvas import CanvasView, CanvasScene
 from .tools import (
     BaseTool, ToolType, SelectTool, PanTool,
-    PolygonTool, SmartPolygonTool, BBoxTool, OBBTool, AlignTool, BrushTool, CalibrateTool, KeypointTool
+    PolygonTool, SmartPolygonTool, BBoxTool, OBBTool, AlignTool, BrushTool, CalibrateTool, KeypointTool,
+    PolylineTool, PointTool, EllipseTool, CutLineTool,
 )
 from .main_window_features import FeaturesMixin
 from .main_window_keypoints import KeypointsMixin
+from .main_window_extensions import ExtensionsMixin
+from .main_window_shapes import ShapeOpsMixin
+from .main_window_data import DataToolsMixin
 from .widgets import ClassPanel, AnnotationPanel, PropertiesPanel
 from .widgets.sam_settings_dialog import SamSettingsDialog
 from .widgets.yolo_panel import YoloPanel
@@ -30,10 +34,11 @@ from .widgets.straighten_dialog import StraightenDialog
 from .widgets.split_dialog import SplitDialog
 from .models import (
     Project, ImageEntry, PolygonAnnotation, BBoxAnnotation, OBBAnnotation, LabelStatus, AnnotationSource,
-    ClassDefinition, KeypointAnnotation, Keypoint,
+    ClassDefinition, KeypointAnnotation, Keypoint, PolylineAnnotation, PointAnnotation,
 )
 from .io import ProjectIO, YOLOExporter, COCOExporter, SAM2Exporter
 from .io.project_io import ProjectLoadError
+from .models.attributes import current_annotator
 from .io.dataset_split import (
     SplitSettings, DEFAULT_RATIOS, export_split, existing_dataset_dirs, ExportCancelled,
 )
@@ -53,7 +58,18 @@ from .commands import (
 log = logging.getLogger(__name__)
 
 
-class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
+def _action_text_setter(action, prefix: str):
+    """Slot that sets '<prefix> <text>' on `action`, ignoring signals after the action is gone
+    (the undo stack can still emit while the window is being destroyed)."""
+    from shiboken6 import isValid
+
+    def set_text(text: str):
+        if isValid(action):
+            action.setText(f"{prefix} {text}" if text else prefix)
+    return set_text
+
+
+class MainWindow(DataToolsMixin, ShapeOpsMixin, ExtensionsMixin, FeaturesMixin, KeypointsMixin, QMainWindow):
     """
     Main application window.
     """
@@ -116,9 +132,11 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
         self._connect_signals()
         self._connect_feature_signals()
         self._connect_keypoint_signals()
+        self._setup_extensions()
 
         # Restore state
         self._restore_feature_state()
+        self._restore_extension_state()
         self._restore_state()
         
         # Set default tool
@@ -146,6 +164,10 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
             ToolType.BRUSH: BrushTool(self),
             ToolType.CALIBRATE: CalibrateTool(self),
             ToolType.KEYPOINT: KeypointTool(self),
+            ToolType.POLYLINE: PolylineTool(self),
+            ToolType.POINT: PointTool(self),
+            ToolType.ELLIPSE: EllipseTool(self),
+            ToolType.CUT_LINE: CutLineTool(self),
         }
         
         for tool in self._tools.values():
@@ -162,6 +184,9 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
         self._tools[ToolType.BBOX].bbox_created.connect(self._on_bbox_created)
         self._tools[ToolType.OBB].obb_created.connect(self._on_obb_created)
         self._tools[ToolType.ALIGN].line_drawn.connect(self._on_align_line_drawn)
+        for tool_type in (ToolType.POLYLINE, ToolType.POINT, ToolType.ELLIPSE):
+            self._tools[tool_type].shape_created.connect(self._on_polygon_created)
+        self._tools[ToolType.CUT_LINE].cut_drawn.connect(self._on_cut_line_drawn)
     
     def _setup_menus(self):
         """Setup menu bar."""
@@ -236,16 +261,14 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
         undo_action.setEnabled(False)
         undo_action.triggered.connect(self._undo)
         self._undo_stack.canUndoChanged.connect(undo_action.setEnabled)
-        self._undo_stack.undoTextChanged.connect(
-            lambda text: undo_action.setText(f"Undo {text}" if text else "Undo"))
+        self._undo_stack.undoTextChanged.connect(_action_text_setter(undo_action, "Undo"))
 
         redo_action = edit_menu.addAction("Redo")
         redo_action.setShortcuts([QKeySequence.Redo, QKeySequence("Ctrl+Y")])
         redo_action.setEnabled(False)
         redo_action.triggered.connect(self._redo)
         self._undo_stack.canRedoChanged.connect(redo_action.setEnabled)
-        self._undo_stack.redoTextChanged.connect(
-            lambda text: redo_action.setText(f"Redo {text}" if text else "Redo"))
+        self._undo_stack.redoTextChanged.connect(_action_text_setter(redo_action, "Redo"))
         
         edit_menu.addSeparator()
         
@@ -354,6 +377,9 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
             (ToolType.BBOX, "BBox", "B"),
             (ToolType.OBB, "OBB", "O"),
             (ToolType.KEYPOINT, "Keypoints", "K"),
+            (ToolType.POLYLINE, "Line", "I"),
+            (ToolType.POINT, "Point", "."),
+            (ToolType.ELLIPSE, "Ellipse", "C"),
             (ToolType.ALIGN, "Align", "L"),
             (ToolType.BRUSH, "Brush", "E"),
         ]
@@ -587,6 +613,7 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
         """Save application state."""
         self._settings.setValue("geometry", self.saveGeometry())
         self._settings.setValue("windowState", self.saveState())
+        self._save_extension_state()
         
         if self._project and self._project_file_path:
             self._settings.setValue("lastProject", self._project_file_path)
@@ -913,6 +940,7 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
             self._update_image_label()
             self._annotation_panel.set_annotations(image.annotations)
             self._on_image_loaded_features()
+            self._on_image_loaded_extensions()
         else:
             # Never leave the previous image (and its shapes) on screen
             reason = "file not found" if not os.path.exists(image.path) else "cannot be decoded"
@@ -922,6 +950,7 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
             self._update_image_label()
             self._annotation_panel.set_annotations(image.annotations)
             self._on_image_loaded_features()
+            self._on_image_loaded_extensions()
             self._update_status(f"Could not load {image.filename}: {reason}")
     
     def _next_image(self):
@@ -1106,6 +1135,9 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
         
         image = self._project.current_image
         
+        if action.startswith("create_"):
+            self._apply_attribute_defaults(args[0])
+
         if action == "create_polygon":
             annotation = args[0]
             image.add_annotation(annotation)
@@ -1222,7 +1254,13 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
             corners = self._scene._get_annotation_corner_points(ann) if ann else []
             if 0 <= vertex_idx < len(corners) and tuple(corners[vertex_idx]) == (x, y):
                 return
-            if ann and isinstance(ann, PolygonAnnotation):
+            if ann and isinstance(ann, PointAnnotation):
+                ann.x, ann.y = x, y
+                ann.touch()
+                self._project.current_image.dirty = True
+                self._update_save_state(clean=False)
+                self._scene.update_polygon(ann)
+            elif ann and isinstance(ann, (PolygonAnnotation, PolylineAnnotation)):
                 if 0 <= vertex_idx < len(ann.points):
                     ann.points[vertex_idx] = (x, y)
                     ann.touch()
@@ -1280,7 +1318,7 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
             return
         
         ann = self._project.current_image.get_annotation(ann_id)
-        if ann and isinstance(ann, PolygonAnnotation):
+        if ann and isinstance(ann, (PolygonAnnotation, PolylineAnnotation)):
             before = self._geometry_snapshot(ann)
             # Insert new vertex
             ann.points.insert(insert_idx, (x, y))
@@ -1302,10 +1340,11 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
             return
         
         ann = self._project.current_image.get_annotation(ann_id)
-        if ann and isinstance(ann, PolygonAnnotation):
-            # Don't allow removing if polygon would become invalid (<3 points)
-            if len(ann.points) <= 3:
-                self._update_status("Cannot remove: polygon needs at least 3 vertices")
+        if ann and isinstance(ann, (PolygonAnnotation, PolylineAnnotation)):
+            # Don't allow removing if the shape would become invalid
+            minimum = 2 if isinstance(ann, PolylineAnnotation) else 3
+            if len(ann.points) <= minimum:
+                self._update_status(f"Cannot remove: the shape needs at least {minimum} vertices")
                 return
             
             if 0 <= vertex_idx < len(ann.points):
@@ -1515,7 +1554,7 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
             include_unlabeled=self._settings.value("exportSplitUnlabeled", False, type=bool),
         )
         
-        dialog = SplitDialog(title, num_labeled, num_total, settings, self)
+        dialog = SplitDialog(title, num_labeled, num_total, settings, self, project=self._project)
         if dialog.exec() != SplitDialog.Accepted:
             return
         settings = dialog.settings
@@ -1568,8 +1607,10 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
         
         QMessageBox.information(
             self, title,
-            f"Exported {sum(counts.values())} images to:\n{path}\n\n"
-            f"train: {counts['train']}\nval: {counts['val']}\ntest: {counts['test']}"
+            f"Exported {counts['train'] + counts['val'] + counts['test']} images to:\n{path}\n\n"
+            f"train: {counts['train']}"
+            + (f" (incl. {counts['augmented']} augmented)" if counts.get("augmented") else "")
+            + f"\nval: {counts['val']}\ntest: {counts['test']}"
         )
     
     def _export_coco(self):
@@ -2015,7 +2056,7 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
         """Copy the SAM 3 post-processing settings to the point/box service settings."""
         source = self._sam3_text_settings
         for name in ("mask_threshold", "min_area", "simplification_epsilon",
-                     "max_vertices", "top_k_candidates"):
+                     "max_vertices", "keep_holes", "top_k_candidates"):
             setattr(target, name, getattr(source, name))
 
     def _on_sam3_interactive_requested(self, prompt):
@@ -2207,6 +2248,7 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
                 cls = self._project.classes[0]
                 self._on_class_selected(cls.id, cls.name, cls.color)
         self._on_project_changed_features()
+        self._on_project_changed_extensions()
     
     def _update_title(self):
         """Update window title with project name."""
@@ -2436,6 +2478,7 @@ class MainWindow(FeaturesMixin, KeypointsMixin, QMainWindow):
             if ann:
                 ann.label_status = (LabelStatus.ACCEPTED if action == "accept_proposal"
                                     else LabelStatus.PROPOSED)
+                ann.reviewed_by = current_annotator() if action == "accept_proposal" else ""
                 image.dirty = True
                 # Re-add so the item switches between the dashed proposal and solid label style
                 self._scene_remove(ann)

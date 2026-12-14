@@ -214,4 +214,11 @@ def preprocessing_info(adapter: str, task: str) -> Dict[str, Any]:
             "output": "mask logits per prompt (threshold 0), predicted IoU, object score",
             "postprocessing": "upsample masks to the original size, threshold at 0, optional hole filling",
         }
+    if adapter == "maskrcnn":
+        return {
+            "input": "RGB image scaled down so its longest side is at most imgsz, pixel / 255; torchvision "
+                     "then resizes (800-1333) and normalises with ImageNet mean/std",
+            "output": "boxes (xyxy), class ids (0 = background), scores, per-instance mask probabilities",
+            "postprocessing": "score threshold; masks thresholded at 0.5 and traced into polygons",
+        }
     return {}

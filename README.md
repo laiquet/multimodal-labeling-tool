@@ -18,6 +18,11 @@ A professional desktop image annotation tool built with PySide6, featuring manua
 - **OBB Tool** (O) — Create oriented bounding box annotations
 - **Keypoints Tool** (K) — Place landmarks / pose keypoints in the order of the class's keypoint schema (see below)
 - **Brush** (E) — Paint into or erase from a polygon's mask to fix SAM results; the outline is retraced after each stroke
+- **Line Tool** (I) — Open polylines (e.g. a fish's length, a crack, a root): click points, Enter or double-click to finish
+- **Point Tool** (.) — Single points (counting, landmarks without a schema)
+- **Ellipse Tool** (C) — Drag an ellipse (Shift = circle); it becomes an editable polygon
+- **Polygons with holes** — SAM masks keep their holes (rings, gaps) when **Keep holes** is ticked in SAM Settings; holes are drawn, measured and exported (COCO RLE, CVAT / Datumaro masks; YOLO gets one keyhole outline)
+- **Shape operations** (**Edit → Shape**) — Merge overlapping shapes of the same class (Ctrl+Alt+M), Subtract overlapping shapes (Ctrl+Alt+S), Cut Out, Split Along a Line (Ctrl+Alt+X, then draw the cut), Fill Holes, Simplify and Smooth outlines; each is one undo step
 - **Convert shapes** — Turn a selected mask into a box or oriented box (or a box into a polygon) via **Edit → Convert Selected Shape**
 - **Copy labels from the previous image** (Ctrl+Shift+V) — for image series that barely change
 
@@ -35,13 +40,26 @@ A professional desktop image annotation tool built with PySide6, featuring manua
 - **YOLO pose models** — **Data → Train YOLO → Pose / keypoints** trains one; its predictions (YOLO panel or Batch Auto-Label) come back as keypoint proposals; **File → Import → YOLO Pose Labels** reads existing pose labels
 - Keypoints are drawn in **Plot Labeled Images** and checked by **Review → Check Labels** (no schema, wrong count, no / missing points, points outside the box), and they rotate with the image
 
+### Attributes, Tags and Teamwork
+- **Class attributes** (**Edit → Class Attributes**) — typed fields per class (yes/no, choice, number, text) with defaults and "required"; edited in the Properties panel, checked by Check Labels and exported (COCO, CVAT, Datumaro, JSON/CSV, measurements CSV)
+- **Image tags** — Tags panel (e.g. *blurry*, *exclude*, *night*); filter the Images panel by tag; exported with the images
+- **Annotator name** (**Edit → Annotator Name**) — new shapes, accepted proposals and reviewed images record who did them; Dataset Statistics shows per-annotator counts
+- **Assign images** (**Review → Assign Images to Annotators**) — share the images round robin or in consecutive blocks; each person filters the Images panel by *My images* and jumps with **Review → Next Image Assigned to Me** (Ctrl+J)
+- **Consensus** — **Review → Compare Annotators → Merge B into the Project** keeps your labels, adds the other annotator's extra objects and their version of every disagreement (class or outline) as proposals named after the disagreement, and tags those images *needs-consensus*; settle them with Accept/Reject Proposals. One undo step
+
+### View
+- **Image Adjustments** panel — brightness, contrast, gamma, local contrast (CLAHE), invert, and window/level for 16-bit images; display only (exports and models see the original)
+- **Minimap**, **Crosshair** (X) and **Onion skin** (Ctrl+Shift+O: the previous image overlaid faintly, for sequences)
+- **View → Go To** — next unlabelled image (U), next image with proposals (J)
+
 ### SAM2 Integration (Point/Box Prompts)
 - Automatic SAM model type detection (vit_h, vit_l, vit_b)
 - Positive/negative click prompts
 - Box prompts (drag a rectangle), combinable with clicks to refine the same object
 - Multiple mask candidate selection
 - Auto-accept on tool switch or image change
-- Configurable mask-to-polygon conversion (threshold, min area, simplification epsilon, max vertices, top-K candidates)
+- Configurable mask-to-polygon conversion (threshold, min area, simplification epsilon, max vertices, top-K candidates, keep holes)
+- **SAM → Propagate Selected Shape with SAM 2 Video** — tracks the selected shape through the following images with the SAM 2 video predictor (memory of earlier frames, so it survives occlusion better than box-to-box propagation); results are proposals with the same object ID. **File → Import → Video Frames** turns a video into images first
 
 ### SAM3 Text, Point and Box Prompts
 - **Text-based segmentation** — Describe objects to segment (e.g., "person", "car")
@@ -51,6 +69,7 @@ A professional desktop image annotation tool built with PySide6, featuring manua
 - Proposal workflow with accept/reject buttons (with undo/redo support)
 - Confidence threshold control
 - Comma-separated prompts for multiple object types
+- **Tiles for large images** (SAM Settings → SAM 3 → Tiles) — text prompts run on overlapping tiles plus the whole image, and objects cut by tile edges are joined: finds small objects in large images (slower)
 
 ### YOLO Auto-Labeling
 - Load YOLO models for automatic detection/segmentation
@@ -59,6 +78,7 @@ A professional desktop image annotation tool built with PySide6, featuring manua
 - Proposed annotation visualization (dashed outlines)
 - Accept/reject individual or all proposals (with undo/redo support)
 - Automatic class mapping from model classes to project classes by name
+- **Tiles (small objects)** in the YOLO panel — predict on overlapping tiles (and optionally the whole image) and merge; **File → Export → YOLO Tiles** writes a matching tiled training set
 
 ### Batch Auto-Labelling and Review
 - **Data → Batch Auto-Label** runs YOLO or SAM 3 text prompts over all images (or only unlabelled ones, or from the current image on) in the background; results are proposals, never accepted automatically
@@ -70,16 +90,29 @@ A professional desktop image annotation tool built with PySide6, featuring manua
 ### Quality and Review Tools
 - **Review → Check Labels** — empty images, tiny / degenerate / duplicate shapes, shapes outside the image, unknown and rare classes, unreviewed proposals; double-click to jump to a problem
 - **Review → Compare Annotators** — agreement between two label sets (precision, recall, F1, mean IoU, class disagreements per image), exportable to CSV
-- **Data → Dataset Statistics** — objects per class and type, object sizes, objects per image (charts can be saved)
+- **Review → Find Label Errors with a Model** — runs a YOLO model over the project and lists likely mistakes: objects the model finds that aren't labelled, class disagreements, outlines that differ, labels the model can't find; add the missed ones as proposals
+- **Data → Find Similar Images / Near-Duplicates** — CLIP (or fast colour/layout) features; images like the current one, groups of near-duplicates, and **Tag Duplicates** to keep them out of training
+- **Data → Dataset Statistics** — objects per class and type, object sizes, objects per image, per annotator and per tag (charts can be saved)
 - **Undo for vertex edits** — moving, adding and removing vertices and brush strokes can be undone (Ctrl+Z)
 
 ### Measurement
 - **Real-world units** — **Measure → Calibrate Scale**: drag along a known distance (e.g. a ruler) and enter its length; or **Measure → Set Scale** (mm per pixel). Saved with the project
 - **Properties panel** shows area, exact pixel area, size along the image axes, length/breadth along the object and its angle, in mm when a scale is set
 - **Object IDs** — **Edit → Link Object IDs from Previous Image** (Ctrl+Shift+L) gives the same object (e.g. one fish) the same ID across images; editable in the Properties panel
+- **Per-image scale** — **Measure → Set Scale for This Image Only** when the camera distance changes; calibrating asks *All images* or *This image only*; scale changes can be undone
+- **Measure → Export Project Measurements (CSV)** — every object of every image with its image's scale, tags, annotator and attributes; lines measure their length, points their position
+- **Measure → Measurement Report (HTML)** — summary per class and growth curves of objects followed across images (object IDs), with charts, in one self-contained file
 
 ### Training
-- **Data → Train YOLO** — exports a train/val/test split of the accepted labels, trains an Ultralytics YOLO model (segmentation, detection, oriented boxes or pose / keypoints) in a separate process with a live log, and hands the trained model to the YOLO panel for the next round of auto-labelling
+- **Data → Train YOLO** — exports a train/val/test split of the accepted labels, trains an Ultralytics YOLO model (segmentation, detection, oriented boxes or pose / keypoints) in a separate process with a live log and charts, and hands the trained model to the YOLO panel for the next round of auto-labelling. *Only images marked reviewed* trains on checked labels
+- **Augmentation (extend the training set)** — in Train YOLO and every export with a train/val/test split, tick *Extend the training set* and **Configure...** Roboflow-style transforms, with a live preview of augmented samples and their labels:
+  - *Outputs per image* (1–50 augmented copies of each training image, besides the original); each copy draws its own random values within the ranges
+  - *Geometric:* flip (horizontal / vertical), 90° rotate (clockwise, counter-clockwise, upside down), crop (random zoom in), rotation ±°, shear ±° (horizontal / vertical), mosaic (2 × 2 with other training images)
+  - *Photometric:* grayscale (% of outputs), hue ±°, saturation ±%, brightness ±%, exposure ±%, blur, motion blur, noise (% of pixels), cutout
+  - Presets: light, medium, top-down / microscopy (any orientation), small objects (mosaic)
+  - Labels are transformed exactly (polygons with holes, boxes, oriented boxes, keypoints, lines, points) and clipped to the image; mirroring swaps left/right keypoints. Only the training split is augmented: validation and test stay real images. Copies are named `<image>_aug1...`, the settings are saved as `augmentation.json`, and the same seed gives the same dataset
+- **Image classification from tags** — Train YOLO → *Classification (image tags)* trains a YOLO classifier on images carrying exactly one tag; **Data → Suggest Image Tags with a Classifier** then suggests a tag for the other images, to tick and apply (one undo step)
+- **Data → Retrain & Propose** — the labelling loop in one step: fine-tune the model in use on the reviewed labels, then propose labels on every image that has none
 
 ### Vertex Editing (All Annotation Types)
 - **Polygons** — Drag vertices to reshape, double-click edge to add vertex, right-click vertex to remove (min 3 vertices enforced)
@@ -126,11 +159,17 @@ A professional desktop image annotation tool built with PySide6, featuring manua
 | YOLO Segmentation | ✓ | ✓ |
 | YOLO OBB | ✓ | ✓ |
 | YOLO Pose (keypoints) | ✓ | ✓ |
-| COCO JSON (incl. keypoints) | ✓ (boxes, polygons) | ✓ |
+| COCO JSON (incl. keypoints, RLE masks with holes, attributes) | ✓ | ✓ |
 | SAM 2 (RLE masks) | ✓ | ✓ |
-| CVAT XML 1.1 (boxes, polygons, skeletons) | | ✓ |
-| Datumaro (boxes, polygons, points) | | ✓ |
+| CVAT XML 1.1 (boxes incl. rotated, polygons, polylines, points, masks, skeletons, attributes, tags) | ✓ | ✓ |
+| Datumaro (boxes, polygons, polylines, points, masks, attributes) | | ✓ |
+| Pascal VOC XML | ✓ | |
+| LabelMe JSON (polygons, rectangles, circles, lines, points, masks, flags → tags) | ✓ | |
 | Keypoints JSON / CSV | | ✓ |
+| YOLO tiles (small objects) | | ✓ |
+| Video frames (MP4, AVI, MOV...) | ✓ (as images) | |
+
+Imports (**File → Import**) match labels to the open images by file name and are one undo step.
 
 Exports contain accepted labels only; unreviewed proposals are left out.
 Keypoint coordinates are image pixels with the origin at the image's top-left corner (YOLO: divided by the image size). Missing keypoints are written as `0, 0` with visibility `0` (CVAT: `outside="1"`; JSON: `null`). COCO and Datumaro skeletons use 1-based keypoint numbers, as COCO does.
@@ -366,6 +405,17 @@ Run `python main.py plot --help` for all options.
 | Accept Proposals & Next | Y |
 | Reject Proposals & Next | N |
 | Toggle Image Reviewed | M |
+| Line Tool | I |
+| Point Tool | . |
+| Ellipse Tool (Shift = circle) | C |
+| Merge Overlapping Shapes | Ctrl+Alt+M |
+| Subtract Overlapping Shapes | Ctrl+Alt+S |
+| Split Along a Line | Ctrl+Alt+X |
+| Crosshair | X |
+| Onion Skin | Ctrl+Shift+O |
+| Next Unlabelled Image | U |
+| Next Image with Proposals | J |
+| Next Image Assigned to Me | Ctrl+J |
 
 ## Tool Guides
 
@@ -474,11 +524,11 @@ Run `python main.py plot --help` for all options.
 
 - **Datasets:** immutable versions, validation, splits and analytics.
 - **Training:**
-  - Models: YOLO26 detection/segmentation, SAM 2.1 fine-tuning and RT-DETR.
+  - Models: YOLO26 detection/segmentation, SAM 2.1 fine-tuning, RT-DETR and Mask R-CNN (torchvision, BSD-3 licence: an option when AGPL is a problem).
   - Tools: an augmentation editor using Albumentations.
   - Jobs: background jobs that can be stopped and resumed.
-- **Experiments:** monitoring and comparison, plus Optuna hyperparameter search.
-- **Models and evaluation:** a model registry, evaluation with an error viewer, and an inference playground.
+- **Experiments:** monitoring and comparison, plus Optuna hyperparameter search. Optionally mirrored to **TensorBoard** (`tensorboard --logdir <workspace>/tensorboard`) and **MLflow** (enter a tracking URI on the Training page; needs `pip install mlflow`).
+- **Models and evaluation:** a model registry, evaluation with an error viewer, and an inference playground. **Model card...** writes an HTML or Markdown card per model: classes with their training counts, dataset version, hyperparameters, metrics, evaluations, licence and limitations.
 - **Active learning and export:** predictions come back as *unreviewed proposals*, never as ground truth; export to ONNX and other formats.
 
 From the command line:

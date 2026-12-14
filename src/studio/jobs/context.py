@@ -42,6 +42,7 @@ class JobContext:
         self._last_progress_write = 0.0
         self.started = time.time()
         self.pruned = False
+        self.tracker = None  # RunTracker (TensorBoard / MLflow), opened by the worker for training jobs
 
     # -- identity ---------------------------------------------------------
     @property
@@ -92,6 +93,8 @@ class JobContext:
         if self.experiment:
             self.db.upsert("epoch_metrics", {"experiment_id": self.experiment["id"], "epoch": int(epoch),
                                              "metrics_json": json.dumps(clean), "created_at": time.time()})
+        if self.tracker is not None:
+            self.tracker.epoch(int(epoch), clean)
         hook = EPOCH_HOOKS.get(self.job_id)
         if hook is not None and hook(int(epoch), clean):
             self.pruned = True

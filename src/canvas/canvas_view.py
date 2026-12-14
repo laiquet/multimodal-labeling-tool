@@ -48,6 +48,10 @@ class CanvasView(QGraphicsView):
         self._preview_frame: Optional[tuple] = None  # (w, h) of output image
         self._grid_visible = False
         self._grid_spacing = 48  # px in viewport coordinates
+
+        # Crosshair through the cursor (helps placing box corners on object edges)
+        self._crosshair = False
+        self._cursor_pos: Optional[QPointF] = None
         
         # High quality rendering
         self.setRenderHints(
@@ -68,6 +72,19 @@ class CanvasView(QGraphicsView):
         self.setFocusPolicy(Qt.StrongFocus)
         
         self._setup_nav_buttons()
+
+        from .minimap import MiniMap
+        self.minimap = MiniMap(self)
+    
+    def set_crosshair_visible(self, visible: bool):
+        self._crosshair = visible
+        self.viewport().update()
+
+    def leaveEvent(self, event):
+        self._cursor_pos = None
+        if self._crosshair:
+            self.viewport().update()
+        super().leaveEvent(event)
     
     @property
     def zoom_level(self) -> float:
@@ -163,6 +180,9 @@ class CanvasView(QGraphicsView):
         """Handle mouse move for panning and position tracking."""
         scene_pos = self.mapToScene(event.position().toPoint())
         self.mouse_scene_pos.emit(scene_pos.x(), scene_pos.y())
+        self._cursor_pos = event.position()
+        if self._crosshair:
+            self.viewport().update()
         
         if self._panning:
             delta = event.position() - self._pan_start
@@ -279,6 +299,7 @@ class CanvasView(QGraphicsView):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._position_nav_buttons()
+        self.minimap.refresh()
     
     # Rotation preview -------------------------------------------------------
     
@@ -324,6 +345,18 @@ class CanvasView(QGraphicsView):
     
     def drawForeground(self, painter: QPainter, rect: QRectF):
         super().drawForeground(painter, rect)
+        if self._crosshair and self._cursor_pos is not None:
+            painter.save()
+            painter.resetTransform()
+            painter.setRenderHint(QPainter.Antialiasing, False)
+            vp = self.viewport().rect()
+            x, y = int(self._cursor_pos.x()), int(self._cursor_pos.y())
+            for color, offset in ((QColor(0, 0, 0, 120), 1), (QColor(255, 255, 255, 170), 0)):
+                pen = QPen(color, 1, Qt.DashLine)
+                painter.setPen(pen)
+                painter.drawLine(x + offset, 0, x + offset, vp.height())
+                painter.drawLine(0, y + offset, vp.width(), y + offset)
+            painter.restore()
         if not (self._grid_visible or self._preview_frame):
             return
         

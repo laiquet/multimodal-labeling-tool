@@ -11,10 +11,16 @@ from typing import Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
-from ..models import PolygonAnnotation, OBBAnnotation, KeypointAnnotation, LabelStatus
+from ..models import (
+    PolygonAnnotation, OBBAnnotation, KeypointAnnotation, LabelStatus, PolylineAnnotation, PointAnnotation,
+)
 
 
 def annotation_type(ann) -> str:
+    if isinstance(ann, PolylineAnnotation):
+        return "polyline"
+    if isinstance(ann, PointAnnotation):
+        return "point"
     if isinstance(ann, KeypointAnnotation):
         return "keypoints"
     if isinstance(ann, OBBAnnotation):
@@ -46,8 +52,16 @@ def oriented_dimensions(ann) -> Tuple[float, float, float, Tuple[float, float]]:
     image x-axis, as seen on screen) and the rectangle's center.
     """
     points = ann.outline()
+    if isinstance(ann, PolylineAnnotation) and len(points) >= 2:
+        # Length along the line; breadth is the spread across its end-to-end direction
+        (x0, y0), (x1, y1) = points[0], points[-1]
+        angle = math.degrees(math.atan2(-(y1 - y0), x1 - x0)) % 180.0
+        xs = [p[0] for p in points]
+        ys = [p[1] for p in points]
+        return float(ann.length), 0.0, angle, ((min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2)
     if len(points) < 3:
-        return 0.0, 0.0, 0.0, (0.0, 0.0)
+        center = points[0] if points else (0.0, 0.0)
+        return 0.0, 0.0, 0.0, (float(center[0]), float(center[1]))
     (cx, cy), (w, h), _ = cv2.minAreaRect(np.array(points, dtype=np.float32))
     box = cv2.boxPoints(((cx, cy), (w, h), _))
     # Long side direction from the rectangle corners (robust to OpenCV's angle conventions)
@@ -60,6 +74,9 @@ def oriented_dimensions(ann) -> Tuple[float, float, float, Tuple[float, float]]:
 
 
 def perimeter(ann) -> float:
+    """Closed outline length (holes not included); for a polyline, its length."""
+    if isinstance(ann, PolylineAnnotation):
+        return float(ann.length)
     points = ann.outline()
     if len(points) < 2:
         return 0.0
@@ -82,15 +99,20 @@ def object_mask(ann, image_width: int, image_height: int) -> Tuple[np.ndarray, T
     x1 = min(image_width, int(math.ceil(max(xs))) + 1)
     y1 = min(image_height, int(math.ceil(max(ys))) + 1)
     mask = np.zeros((max(0, y1 - y0), max(0, x1 - x0)), dtype=bool)
-    if mask.size:
+    if mask.size and len(points) >= 3 and not isinstance(ann, PolylineAnnotation):
         rr, cc = polygon([y - 0.5 - y0 for y in ys], [x - 0.5 - x0 for x in xs], mask.shape)
         mask[rr, cc] = True
+        for hole in getattr(ann, "holes", []):
+            if len(hole) >= 3:
+                rr, cc = polygon([p[1] - 0.5 - y0 for p in hole], [p[0] - 0.5 - x0 for p in hole], mask.shape)
+                mask[rr, cc] = False
     return mask, (x0, y0)
 
 
 GEOMETRY_COLUMNS = ["image", "object", "track_id", "class_id", "class_name", "type",
                     "area_px", "area_source", "width_px", "height_px",
-                    "length_px", "breadth_px", "angle_deg", "perimeter_px", "circularity"]
+                    "length_px", "breadth_px", "angle_deg", "perimeter_px", "circularity",
+                    "center_x", "center_y"]
 MM_COLUMNS = ["area_mm2", "width_mm", "height_mm", "length_mm", "breadth_mm", "perimeter_mm"]
 APPEARANCE_COLUMNS = ["mean_r", "mean_g", "mean_b", "mean_gray", "std_gray",
                       "glcm_contrast", "glcm_homogeneity", "glcm_energy", "glcm_correlation"]
@@ -156,7 +178,8 @@ def appearance_features(image_bgr: np.ndarray, ann) -> Dict[str, float]:
 
 
 def measure(image_name: str, annotations, image_width: int = 0, image_height: int = 0,
-            mm_per_pixel: float = 0.0, image_bgr: Optional[np.ndarray] = None) -> List[dict]:
+            mm_per_pixel: float = 0.0, image_bgr: Optional[np.ndarray] = None,
+            image_tags=None) -> List[dict]:
     """
     One row per object: pixel area (exact mask pixels when the label came from
     a mask, otherwise the pixels inside the outline), size along the image
@@ -167,7 +190,13 @@ def measure(image_name: str, annotations, image_width: int = 0, image_height: in
     plotted = [a for a in annotations if is_plotted(a)]
     for index, ann in enumerate(plotted, 1):
         width, height = dimensions(ann)
-        length, breadth, angle, _ = oriented_dimensions(ann)
+        length, breadth, angle, (cx, cy) = oriented_dimensions(ann)
+        if isinstance(ann, PointAnnotation):
+            cx, cy = ann.x, ann.y
+        elif len(ann.outline()) >= 1 and not isinstance(ann, PolylineAnnotation):
+            xs = [p[0] for p in ann.outline()]
+            ys = [p[1] for p in ann.outline()]
+            cx, cy = (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
         perim = perimeter(ann)
         area = ann.pixel_area(image_width or None, image_height or None)
         circularity = 4 * math.pi * ann.area / perim ** 2 if perim > 0 else 0.0
@@ -186,8 +215,17 @@ def measure(image_name: str, annotations, image_width: int = 0, image_height: in
             "breadth_px": round(breadth, 2),
             "angle_deg": round(angle, 1),
             "perimeter_px": round(perim, 2),
-            "circularity": round(min(circularity, 1.0), 4),
+            "circularity": round(min(circularity, 1.0), 4) if ann.area > 0 else "",
+            "center_x": round(cx, 2),
+            "center_y": round(cy, 2),
         }
+        if image_tags:
+            row["image_tags"] = ";".join(image_tags)
+        for key in ("created_by", "reviewed_by"):
+            if getattr(ann, key, ""):
+                row[key] = getattr(ann, key)
+        for name, value in (getattr(ann, "attributes", None) or {}).items():
+            row[f"attr_{name}"] = "" if value is None else value
         if mm_per_pixel > 0:
             s = mm_per_pixel
             row.update({
@@ -208,7 +246,10 @@ def write_measurements_csv(path: str, rows: List[dict], fieldnames: Optional[Lis
     """Write rows; columns are the union of the rows' keys in the standard order."""
     if fieldnames is None:
         present = set().union(*(r.keys() for r in rows)) if rows else set(GEOMETRY_COLUMNS)
-        fieldnames = [c for c in GEOMETRY_COLUMNS + MM_COLUMNS + APPEARANCE_COLUMNS if c in present]
+        standard = GEOMETRY_COLUMNS + MM_COLUMNS + APPEARANCE_COLUMNS
+        fieldnames = [c for c in standard if c in present]
+        meta = [c for c in ("image_tags", "created_by", "reviewed_by") if c in present]
+        fieldnames += meta + sorted(c for c in present if c.startswith("attr_"))
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     # utf-8-sig so Excel shows non-ASCII file names correctly
     with open(path, "w", newline="", encoding="utf-8-sig") as f:

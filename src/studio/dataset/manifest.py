@@ -195,8 +195,12 @@ def annotation_to_instance(ann, class_index: int) -> Optional[Instance]:
     if isinstance(ann, PolygonAnnotation):
         if len(ann.points) < 3:
             return None
+        points = ann.points
+        if ann.holes:
+            from src.io.shape_ops import single_ring
+            points = single_ring(ann)  # Holes as keyhole bridges, like YOLO labels
         return Instance(kind=KIND_POLYGON, bbox=list(ann.get_bounding_box()),
-                        polygon=[[float(x), float(y)] for x, y in ann.points], area=float(ann.area), **common)
+                        polygon=[[float(x), float(y)] for x, y in points], area=float(ann.area), **common)
     if isinstance(ann, BBoxAnnotation):
         return Instance(kind=KIND_BBOX, bbox=[ann.x, ann.y, ann.width, ann.height],
                         area=float(ann.width * ann.height), **common)

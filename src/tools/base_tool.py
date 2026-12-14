@@ -21,6 +21,10 @@ class ToolType(Enum):
     BRUSH = auto()
     CALIBRATE = auto()
     KEYPOINT = auto()
+    POLYLINE = auto()
+    POINT = auto()
+    ELLIPSE = auto()
+    CUT_LINE = auto()
 
 
 class BaseTool(QObject):

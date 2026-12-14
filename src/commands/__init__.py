@@ -21,6 +21,7 @@ from .undo_commands import (
     DeleteKeypointsCommand,
     KeypointSchemaCommand,
     DeleteClassCommand,
+    SetValueCommand,
 )
 from .image_undo_stack import ImageUndoStack
 
@@ -47,5 +48,6 @@ __all__ = [
     "DeleteKeypointsCommand",
     "KeypointSchemaCommand",
     "DeleteClassCommand",
+    "SetValueCommand",
     "ImageUndoStack",
 ]

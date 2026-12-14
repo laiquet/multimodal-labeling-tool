@@ -116,6 +116,10 @@ class SamSettingsDialog(QDialog):
         w["max_vertices"].setRange(3, 500)
         polygon_layout.addRow("Max Vertices:", w["max_vertices"])
 
+        w["keep_holes"] = QCheckBox("Keep holes (at least Min Area pixels)")
+        w["keep_holes"].setToolTip("Masks with holes (rings, gaps) become polygons with holes")
+        polygon_layout.addRow("", w["keep_holes"])
+
         layout.addWidget(polygon_group)
         return w
 
@@ -184,6 +188,22 @@ class SamSettingsDialog(QDialog):
         layout.addWidget(model_group)
 
         self._sam3_widgets = self._post_processing_groups(layout, "Top-K Candidates (point/box):")
+
+        tile_group = QGroupBox("Tiles (text prompts on large images, small objects)")
+        tile_layout = QFormLayout(tile_group)
+        self._sam3_tile = QSpinBox()
+        self._sam3_tile.setRange(0, 8192)
+        self._sam3_tile.setSingleStep(128)
+        self._sam3_tile.setSpecialValueText("Off (whole image)")
+        self._sam3_tile.setSuffix(" px")
+        self._sam3_tile.setToolTip("Run text prompts on overlapping tiles of this size, plus once on the whole "
+                                   "image, and merge objects cut by tile edges. Slower; finds small objects.")
+        tile_layout.addRow("Tile size:", self._sam3_tile)
+        self._sam3_overlap = QDoubleSpinBox()
+        self._sam3_overlap.setRange(0.0, 0.5)
+        self._sam3_overlap.setSingleStep(0.05)
+        tile_layout.addRow("Overlap:", self._sam3_overlap)
+        layout.addWidget(tile_group)
         layout.addStretch()
         return tab
 
@@ -202,6 +222,7 @@ class SamSettingsDialog(QDialog):
         w["top_k"].setValue(s.top_k_candidates)
         w["epsilon"].setValue(s.simplification_epsilon)
         w["max_vertices"].setValue(s.max_vertices)
+        w["keep_holes"].setChecked(getattr(s, "keep_holes", True))
 
     @staticmethod
     def _save_post_processing(w: dict, s):
@@ -210,6 +231,7 @@ class SamSettingsDialog(QDialog):
         s.top_k_candidates = w["top_k"].value()
         s.simplification_epsilon = w["epsilon"].value()
         s.max_vertices = w["max_vertices"].value()
+        s.keep_holes = w["keep_holes"].isChecked()
 
     def _load_settings(self):
         """Load current settings into UI."""
@@ -225,6 +247,8 @@ class SamSettingsDialog(QDialog):
         self._set_combo(self._device_combo_sam3, s3.device)
         self._half_check.setChecked(s3.half)
         self._load_post_processing(self._sam3_widgets, s3)
+        self._sam3_tile.setValue(getattr(s3, "tile_size", 0))
+        self._sam3_overlap.setValue(getattr(s3, "tile_overlap", 0.2))
 
     def _browse_checkpoint(self, edit: QLineEdit, title: str, filter_: str):
         """Browse for checkpoint file."""
@@ -278,6 +302,8 @@ class SamSettingsDialog(QDialog):
         s3.device = self._device_combo_sam3.currentText()
         s3.half = self._half_check.isChecked()
         self._save_post_processing(self._sam3_widgets, s3)
+        s3.tile_size = self._sam3_tile.value()
+        s3.tile_overlap = self._sam3_overlap.value()
         self.accept()
 
     def get_settings(self) -> SamSettings:

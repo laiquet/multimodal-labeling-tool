@@ -9,6 +9,7 @@ from .align_tool import AlignTool
 from .brush_tool import BrushTool
 from .calibrate_tool import CalibrateTool
 from .keypoint_tool import KeypointTool
+from .shape_tools import PolylineTool, PointTool, EllipseTool, CutLineTool
 
 __all__ = [
     "BaseTool",
@@ -23,4 +24,8 @@ __all__ = [
     "BrushTool",
     "CalibrateTool",
     "KeypointTool",
+    "PolylineTool",
+    "PointTool",
+    "EllipseTool",
+    "CutLineTool",
 ]

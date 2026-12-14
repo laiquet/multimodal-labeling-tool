@@ -3,7 +3,7 @@ Properties panel for selected annotation.
 """
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QFormLayout, QLabel, QComboBox,
-    QTextEdit, QDoubleSpinBox, QSpinBox
+    QTextEdit, QDoubleSpinBox, QSpinBox, QGroupBox, QLineEdit
 )
 from PySide6.QtCore import Qt, Signal
 
@@ -22,6 +22,7 @@ class PropertiesPanel(QWidget):
     class_changed = Signal(str, int)  # annotation_id, new_class_id
     notes_changed = Signal(str, str)  # annotation_id, notes
     track_id_changed = Signal(str, object)  # annotation_id, new id or None
+    attribute_changed = Signal(str, str, object)  # annotation_id, attribute name, value (None = unset)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -91,7 +92,20 @@ class PropertiesPanel(QWidget):
         self._track_spin.editingFinished.connect(self._on_track_changed)
         form.addRow("Object ID:", self._track_spin)
 
+        # Who made / accepted it
+        self._made_by_label = QLabel("-")
+        self._made_by_label.setWordWrap(True)
+        self._made_by_label.setToolTip("Annotator name when the shape was made (Edit → Annotator Name), "
+                                       "and who accepted it if it was a model proposal")
+        form.addRow("Made by:", self._made_by_label)
+
         layout.addLayout(form)
+
+        # Attributes defined by the class (rebuilt for each annotation)
+        self._attr_box = QGroupBox("Attributes")
+        self._attr_form = QFormLayout(self._attr_box)
+        layout.addWidget(self._attr_box)
+        self._attr_box.hide()
         
         # Notes
         layout.addWidget(QLabel("Notes:"))
@@ -133,8 +147,15 @@ class PropertiesPanel(QWidget):
         self._no_selection_label.hide()
         
         # Type
-        if isinstance(annotation, PolygonAnnotation):
-            self._type_label.setText("Polygon")
+        kind = type(annotation).__name__
+        if kind == "PolylineAnnotation":
+            self._type_label.setText("Line")
+            self._vertices_label.setText(str(len(annotation.points)))
+        elif kind == "PointAnnotation":
+            self._type_label.setText("Point")
+            self._vertices_label.setText("-")
+        elif isinstance(annotation, PolygonAnnotation):
+            self._type_label.setText("Polygon" + (f" ({len(annotation.holes)} holes)" if annotation.holes else ""))
             self._vertices_label.setText(str(annotation.num_vertices))
         elif isinstance(annotation, OBBAnnotation):
             self._type_label.setText("Oriented Box")
@@ -167,6 +188,71 @@ class PropertiesPanel(QWidget):
         self._notes_edit.blockSignals(True)
         self._notes_edit.setPlainText(annotation.notes)
         self._notes_edit.blockSignals(False)
+
+        made = annotation.created_by or "?"
+        if annotation.model_name:
+            made += f" ({annotation.model_name})"
+        if annotation.reviewed_by:
+            made += f", accepted by {annotation.reviewed_by}"
+        self._made_by_label.setText(made if (annotation.created_by or annotation.reviewed_by
+                                             or annotation.model_name) else "-")
+        self._rebuild_attributes()
+
+    def _rebuild_attributes(self):
+        """Editors for the attributes of the selected annotation's class."""
+        while self._attr_form.rowCount():
+            self._attr_form.removeRow(0)
+        ann = self._annotation
+        cls = next((c for c in self._classes if ann is not None and c.id == ann.class_id), None)
+        defs = cls.attributes if cls else []
+        # Values the class no longer defines are still shown (read-only) so nothing is hidden
+        extra = [k for k in (ann.attributes if ann else {}) if not any(d.name == k for d in defs)]
+        if not defs and not extra:
+            self._attr_box.hide()
+            return
+        self._attr_box.show()
+        for d in defs:
+            value = ann.attributes.get(d.name)
+            label = d.name + (" *" if d.required else "")
+            if d.kind in ("bool", "choice"):
+                combo = QComboBox()
+                combo.addItem("—", None)
+                options = [("Yes", True), ("No", False)] if d.kind == "bool" else [(c, c) for c in d.choices]
+                for text, data in options:
+                    combo.addItem(text, data)
+                index = combo.findData(value) if value is not None else 0
+                combo.setCurrentIndex(max(0, index))
+                combo.currentIndexChanged.connect(
+                    lambda _i, c=combo, n=d.name: self._emit_attribute(n, c.currentData()))
+                self._attr_form.addRow(label, combo)
+            else:
+                edit = QLineEdit("" if value is None else str(value))
+                edit.setPlaceholderText({"int": "whole number", "float": "number", "text": ""}[d.kind])
+                edit.editingFinished.connect(
+                    lambda e=edit, attr=d: self._on_attribute_text(attr, e))
+                self._attr_form.addRow(label, edit)
+        for k in extra:
+            shown = QLabel(f"{ann.attributes[k]!r} (not defined for this class)")
+            shown.setStyleSheet("color: gray;")
+            self._attr_form.addRow(k, shown)
+
+    def _on_attribute_text(self, attr, edit: QLineEdit):
+        if self._annotation is None:
+            return
+        try:
+            value = attr.coerce(edit.text().strip())
+        except ValueError as e:
+            edit.setStyleSheet("background: #5a2020;")
+            edit.setToolTip(str(e))
+            return
+        edit.setStyleSheet("")
+        edit.setToolTip("")
+        if self._annotation.attributes.get(attr.name) != value:
+            self._emit_attribute(attr.name, value)
+
+    def _emit_attribute(self, name: str, value):
+        if self._annotation is not None:
+            self.attribute_changed.emit(self._annotation.id, name, value)
     
     def refresh_geometry(self):
         """Update the shape-derived fields after the annotation's points changed."""
@@ -179,7 +265,12 @@ class PropertiesPanel(QWidget):
         mm2 = lambda px2: f"  ({px2 * s * s:,.2f} mm²)" if s > 0 else ""
         mm = lambda px: f"{px * s:.2f} mm" if s > 0 else f"{px:.1f} px"
 
-        self._area_label.setText(f"{annotation.area:.1f} px²{mm2(annotation.area)}")
+        if type(annotation).__name__ == "PolylineAnnotation":
+            self._area_label.setText(f"length {mm(annotation.length)}")
+        elif type(annotation).__name__ == "PointAnnotation":
+            self._area_label.setText(f"at ({annotation.x:.1f}, {annotation.y:.1f})")
+        else:
+            self._area_label.setText(f"{annotation.area:.1f} px²{mm2(annotation.area)}")
         if isinstance(annotation, PolygonAnnotation):
             self._vertices_label.setText(str(annotation.num_vertices))
         elif isinstance(annotation, KeypointAnnotation):
@@ -237,6 +328,10 @@ class PropertiesPanel(QWidget):
         self._vertices_label.setText("-")
         self._confidence_spin.setValue(0)
         self._notes_edit.clear()
+        self._made_by_label.setText("-")
+        while self._attr_form.rowCount():
+            self._attr_form.removeRow(0)
+        self._attr_box.hide()
         self._no_selection_label.show()
     
     def _on_class_changed(self, index: int):

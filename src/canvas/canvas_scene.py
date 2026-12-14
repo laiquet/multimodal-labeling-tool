@@ -7,8 +7,22 @@ from PySide6.QtGui import QPixmap, QImage, QImageReader, QColor, QTransform, QFo
 
 from typing import Callable, Dict, Optional, List, Tuple
 
-from .items import PolygonItem, VertexHandle, BBoxItem, OBBItem, KeypointItem, KeypointDot
-from ..models import PolygonAnnotation, BBoxAnnotation, OBBAnnotation, KeypointAnnotation
+from .items import PolygonItem, PointItem, VertexHandle, BBoxItem, OBBItem, KeypointItem, KeypointDot
+from ..models import (
+    PolygonAnnotation, BBoxAnnotation, OBBAnnotation, KeypointAnnotation, PolylineAnnotation, PointAnnotation,
+)
+
+
+def _read_oriented_qimage(path: str) -> QImage:
+    reader = QImageReader(path)
+    reader.setAutoTransform(True)
+    return reader.read()
+
+
+_HIGH_DEPTH_FORMATS = {
+    QImage.Format_Grayscale16, QImage.Format_RGBA64, QImage.Format_RGBX64,
+    QImage.Format_RGBA64_Premultiplied,
+}
 
 
 def load_oriented_pixmap(path: str) -> QPixmap:
@@ -48,6 +62,15 @@ class CanvasScene(QGraphicsScene):
         self._image_width = 0
         self._image_height = 0
 
+        # Display adjustments (view only; see display_adjust.py)
+        from .display_adjust import DisplaySettings
+        self._display = DisplaySettings()
+        self._image_path = ""
+        self._base_pixmap: Optional[QPixmap] = None   # As read, 8-bit
+        self._source_array = None                      # Raw pixels, loaded when adjustments need them
+        self._high_depth = False
+        self._onion_item = None
+
         # Maps annotation_id -> graphics item
         self._polygon_items: Dict[str, PolygonItem] = {}
         self._bbox_items: Dict[str, BBoxItem] = {}
@@ -68,20 +91,83 @@ class CanvasScene(QGraphicsScene):
         self._schema_provider = provider
     
     def load_image(self, image_path: str) -> bool:
-        """Load and display an image (EXIF orientation applied)."""
-        pixmap = load_oriented_pixmap(image_path)
-        if pixmap.isNull():
+        """Load and display an image (EXIF orientation applied, display adjustments on top)."""
+        qimage = _read_oriented_qimage(image_path)
+        if qimage.isNull():
             return False
         
         self.clear_all()
+        self._image_path = image_path
+        self._high_depth = qimage.format() in _HIGH_DEPTH_FORMATS
+        self._base_pixmap = QPixmap.fromImage(qimage)
+        self._source_array = None
         
-        self._image_item = self.addPixmap(pixmap)
+        self._image_item = self.addPixmap(self._base_pixmap)
         self._image_item.setZValue(-100)
-        self._image_width = pixmap.width()
-        self._image_height = pixmap.height()
+        self._image_item.setTransformationMode(Qt.SmoothTransformation)
+        self._image_width = qimage.width()
+        self._image_height = qimage.height()
         
         self.setSceneRect(0, 0, self._image_width, self._image_height)
+        if self._high_depth or not self._display.is_identity:
+            self._render_display()
         return True
+
+    # -- display adjustments ---------------------------------------------
+    @property
+    def display_settings(self):
+        return self._display
+
+    @property
+    def is_high_depth(self) -> bool:
+        return self._high_depth
+
+    def source_array(self):
+        """Raw pixels of the current image (any bit depth, EXIF-oriented), or None."""
+        if self._source_array is None and self._image_path:
+            import cv2
+            from ..io.image_io import imread
+            self._source_array = imread(self._image_path, cv2.IMREAD_UNCHANGED)
+        return self._source_array
+
+    def set_display_settings(self, settings):
+        """Change what the canvas shows (never the file). Re-renders the current image."""
+        self._display = settings
+        if self._image_item is not None:
+            self._render_display()
+
+    def _render_display(self):
+        if self._image_item is None:
+            return
+        if self._display.is_identity and not self._high_depth:
+            self._image_item.setPixmap(self._base_pixmap)
+            return
+        array = self.source_array()
+        if array is None:
+            self._image_item.setPixmap(self._base_pixmap)
+            return
+        from .display_adjust import apply, to_qimage
+        shown = apply(array, self._display)
+        self._image_item.setPixmap(QPixmap.fromImage(to_qimage(shown)))
+
+    # -- onion skin --------------------------------------------------------
+    def set_onion_image(self, image_path: Optional[str], opacity: float = 0.35):
+        """Show another image (e.g. the previous one) faintly over the current one; None hides it."""
+        if self._onion_item is not None:
+            self.removeItem(self._onion_item)
+            self._onion_item = None
+        if not image_path or self._image_item is None:
+            return
+        pixmap = load_oriented_pixmap(image_path)
+        if pixmap.isNull():
+            return
+        if (pixmap.width(), pixmap.height()) != (self._image_width, self._image_height):
+            pixmap = pixmap.scaled(self._image_width, self._image_height,
+                                   Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        self._onion_item = self.addPixmap(pixmap)
+        self._onion_item.setZValue(-99)
+        self._onion_item.setOpacity(max(0.0, min(1.0, opacity)))
+        self._onion_item.setAcceptedMouseButtons(Qt.NoButton)
     
     def show_unavailable_image(self, image_path: str, reason: str):
         """Replace everything with a message: the image could not be loaded."""
@@ -111,6 +197,11 @@ class CanvasScene(QGraphicsScene):
         """Clear all items from scene."""
         self.clear()
         self._image_item = None
+        self._onion_item = None
+        self._image_path = ""
+        self._base_pixmap = None
+        self._source_array = None
+        self._high_depth = False
         self._polygon_items.clear()
         self._bbox_items.clear()
         self._obb_items.clear()
@@ -151,12 +242,17 @@ class CanvasScene(QGraphicsScene):
         # Check if annotation is proposed (for dashed style)
         is_proposed = getattr(annotation, 'is_proposed', False)
         
-        item = PolygonItem(
-            annotation.id,
-            annotation.points,
-            annotation.color,
-            proposed=is_proposed
-        )
+        if isinstance(annotation, PointAnnotation):
+            item = PointItem(annotation.id, annotation.x, annotation.y, annotation.color, proposed=is_proposed)
+        else:  # Polygons (with holes) and open polylines
+            item = PolygonItem(
+                annotation.id,
+                annotation.points,
+                annotation.color,
+                proposed=is_proposed,
+                holes=getattr(annotation, "holes", None),
+                closed=not isinstance(annotation, PolylineAnnotation),
+            )
         item.set_locked(annotation.locked)
         item.set_visible_state(annotation.visible)
         self.addItem(item)
@@ -176,7 +272,7 @@ class CanvasScene(QGraphicsScene):
         """Update an existing polygon."""
         if annotation.id in self._polygon_items:
             item = self._polygon_items[annotation.id]
-            item.set_points(annotation.points)
+            item.set_points(annotation.outline(), getattr(annotation, "holes", None))
             item.set_color(annotation.color)
             item.set_locked(annotation.locked)
             item.set_visible_state(annotation.visible)
@@ -370,8 +466,10 @@ class CanvasScene(QGraphicsScene):
             # 4 corners: TL, TR, BR, BL
             x, y, w, h = annotation.x, annotation.y, annotation.width, annotation.height
             return [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
-        elif isinstance(annotation, (OBBAnnotation, PolygonAnnotation)):
+        elif isinstance(annotation, (OBBAnnotation, PolygonAnnotation, PolylineAnnotation)):
             return annotation.points
+        elif isinstance(annotation, PointAnnotation):
+            return [(annotation.x, annotation.y)]
         return []
     
     def _show_vertex_handles(self, annotation):
@@ -431,7 +529,7 @@ class CanvasScene(QGraphicsScene):
         """Find annotation at scene position."""
         items = self.items(scene_pos, Qt.IntersectsItemShape, Qt.DescendingOrder, self._device_transform())
         for item in items:
-            if isinstance(item, (PolygonItem, BBoxItem, OBBItem, KeypointItem, KeypointDot)):
+            if isinstance(item, (PolygonItem, PointItem, BBoxItem, OBBItem, KeypointItem, KeypointDot)):
                 return item.annotation_id
         return None
     

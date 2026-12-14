@@ -21,6 +21,13 @@ class ImageEntry:
     dirty: bool = False
     labeled: bool = False
     reviewed: bool = False
+    reviewed_by: str = ""
+    # Scale for this image only (e.g. a different microscope zoom); None = the project's scale
+    mm_per_pixel: Optional[float] = None
+    # Image-level tags (e.g. "blurry", "exclude"); names come from Project.tag_definitions
+    tags: List[str] = field(default_factory=list)
+    # Annotator this image is assigned to ("" = nobody); Review → Assign Images
+    assigned_to: str = ""
     
     def __post_init__(self):
         if not self.filename:
@@ -54,6 +61,13 @@ class ImageEntry:
         self.dirty = False
 
 
+def image_scale(project, image) -> float:
+    """mm per pixel for this image: its own scale, else the project's (0 = not calibrated)."""
+    if image is not None and image.mm_per_pixel:
+        return image.mm_per_pixel
+    return project.mm_per_pixel if project else 0.0
+
+
 @dataclass
 class Project:
     """Project container for images and settings."""
@@ -76,10 +90,14 @@ class Project:
     sam_min_area: int = 100
     sam_simplification_epsilon: float = 2.0
     sam_max_vertices: int = 100
+    sam_keep_holes: bool = True
     sam_top_k_candidates: int = 3
 
     # Real-world scale for measurements; 0 = not calibrated (pixels only)
     mm_per_pixel: float = 0.0
+
+    # Image-level tags available in this project
+    tag_definitions: List[str] = field(default_factory=list)
 
     # Set by ProjectIO when loading (not saved): what was skipped or converted
     load_warnings: List[str] = field(default_factory=list, repr=False, compare=False)

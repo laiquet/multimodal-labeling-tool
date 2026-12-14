@@ -344,6 +344,19 @@ class TrainPage(QWidget):
         ef.addRow("Name:", self.name)
         ef.addRow("Tags:", self.tags)
         ef.addRow("Notes:", self.desc)
+        from src.studio.tracking import mlflow_available, tensorboard_available
+        self.track_tb = QCheckBox("TensorBoard")
+        self.track_tb.setEnabled(tensorboard_available())
+        self.track_tb.setToolTip("Log epochs to <workspace>/tensorboard (view with: tensorboard --logdir ...)"
+                                 if tensorboard_available() else "Install the tensorboard package to use this")
+        self.track_mlflow = QLineEdit()
+        self.track_mlflow.setEnabled(mlflow_available())
+        self.track_mlflow.setPlaceholderText("MLflow tracking URI, e.g. http://localhost:5000 or file:./mlruns"
+                                             if mlflow_available() else "Install the mlflow package to log to MLflow")
+        trow = QHBoxLayout()
+        trow.addWidget(self.track_tb)
+        trow.addWidget(self.track_mlflow, 1)
+        ef.addRow("Also log to:", trow)
         ll.addWidget(box)
 
         box = QGroupBox("4. Checks")
@@ -412,6 +425,10 @@ class TrainPage(QWidget):
 
     def refresh(self):
         from src.studio.dataset import DatasetStore
+        from src.studio.tracking import load_settings
+        tracking = load_settings(self.win.ws)
+        self.track_tb.setChecked(bool(tracking["tensorboard"]) and self.track_tb.isEnabled())
+        self.track_mlflow.setText(tracking["mlflow_uri"])
         cur = self.version.currentData()
         self.version.blockSignals(True)
         self.version.clear()
@@ -706,6 +723,10 @@ class TrainPage(QWidget):
             error(self, "\n".join(aerr))
             return
         tags = [t.strip() for t in self.tags.text().split(",") if t.strip()]
+        from src.studio.tracking import load_settings, save_settings
+        tracking = load_settings(self.win.ws)
+        tracking.update(tensorboard=self.track_tb.isChecked(), mlflow_uri=self.track_mlflow.text().strip())
+        save_settings(self.win.ws, tracking)
         exp = self.win.jobs.create_experiment(
             self.name.text().strip() or f"{self.variant.currentData()} {task}", ad.id, task,
             self.variant.currentData(), self._pretrained(), self.version.currentData(), params, augment,

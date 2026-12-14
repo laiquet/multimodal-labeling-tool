@@ -93,23 +93,8 @@ def sam3_text_predictor(sam3_service, prompts: List[str]):
         return f"Could not load SAM 3 from {sam3_service.settings.checkpoint_path}"
 
     def predict(path: str) -> list:
-        if not sam3_service.set_image(path):
-            return []
-        masks, _, labels, scores = sam3_service.predict_text_scored(prompts)
-        if masks is None:
-            return []
-        out = []
-        for i, mask in enumerate(masks):
-            polygons = sam3_service.mask_to_polygons_with_area(mask)
-            if not polygons:
-                continue
-            points, pixels = max(polygons, key=lambda p: p[1])
-            out.append(dict(
-                shape="polygon", points=points, mask_area=pixels,
-                class_id=-1, class_name=labels[i] if i < len(labels) else prompts[0],
-                confidence=float(scores[i]) if scores is not None and i < len(scores) else None,
-            ))
-        return out
+        # Tiled on large images when SAM 3 settings give a tile size
+        return sam3_service.predict_polygons(path, prompts)
 
     return setup, predict
 

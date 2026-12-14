@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List
 
 from .measure import is_plotted
-from .shape_ops import iou, greedy_match
+from .shape_ops import similarity, greedy_match
 
 
 @dataclass
@@ -80,7 +80,7 @@ def compare_image(name: str, labels_a: list, labels_b: list, iou_threshold: floa
     result = ImageAgreement(image=name)
 
     # Match geometry first, regardless of class, so class disagreements are visible
-    pairs = greedy_match(a, b, iou, iou_threshold, same_class=False)
+    pairs = greedy_match(a, b, similarity, iou_threshold, same_class=False)
     for i, j, overlap in pairs:
         result.ious.append(overlap)
         if a[i].class_id == b[j].class_id:
