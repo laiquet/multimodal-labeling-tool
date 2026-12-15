@@ -183,3 +183,6 @@ class Sam3Panel(QWidget):
     def get_confidence(self) -> float:
         """Get the confidence threshold."""
         return self._conf_spin.value()
+
+    def set_confidence(self, value: float):
+        self._conf_spin.setValue(value)

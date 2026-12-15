@@ -26,6 +26,7 @@ from .main_window_keypoints import KeypointsMixin
 from .main_window_extensions import ExtensionsMixin
 from .main_window_shapes import ShapeOpsMixin
 from .main_window_data import DataToolsMixin
+from .main_window_layout import LayoutMixin
 from .widgets import ClassPanel, AnnotationPanel, PropertiesPanel
 from .widgets.sam_settings_dialog import SamSettingsDialog
 from .widgets.yolo_panel import YoloPanel
@@ -58,6 +59,17 @@ from .commands import (
 log = logging.getLogger(__name__)
 
 
+def _unique_keys(sequences):
+    """Key sequences without repeats: Qt ignores a shortcut registered twice on one action as ambiguous."""
+    seen, out = set(), []
+    for seq in sequences:
+        key = QKeySequence(seq).toString()
+        if key and key not in seen:
+            seen.add(key)
+            out.append(QKeySequence(seq))
+    return out
+
+
 def _action_text_setter(action, prefix: str):
     """Slot that sets '<prefix> <text>' on `action`, ignoring signals after the action is gone
     (the undo stack can still emit while the window is being destroyed)."""
@@ -69,7 +81,7 @@ def _action_text_setter(action, prefix: str):
     return set_text
 
 
-class MainWindow(DataToolsMixin, ShapeOpsMixin, ExtensionsMixin, FeaturesMixin, KeypointsMixin, QMainWindow):
+class MainWindow(LayoutMixin, DataToolsMixin, ShapeOpsMixin, ExtensionsMixin, FeaturesMixin, KeypointsMixin, QMainWindow):
     """
     Main application window.
     """
@@ -133,10 +145,13 @@ class MainWindow(DataToolsMixin, ShapeOpsMixin, ExtensionsMixin, FeaturesMixin, 
         self._connect_feature_signals()
         self._connect_keypoint_signals()
         self._setup_extensions()
+        self._organize_menus()
+        self._capture_default_layout()
 
         # Restore state
         self._restore_feature_state()
         self._restore_extension_state()
+        self._restore_model_panels()
         self._restore_state()
         
         # Set default tool
@@ -264,7 +279,9 @@ class MainWindow(DataToolsMixin, ShapeOpsMixin, ExtensionsMixin, FeaturesMixin, 
         self._undo_stack.undoTextChanged.connect(_action_text_setter(undo_action, "Undo"))
 
         redo_action = edit_menu.addAction("Redo")
-        redo_action.setShortcuts([QKeySequence.Redo, QKeySequence("Ctrl+Y")])
+        redo_action.setShortcuts(_unique_keys(QKeySequence.keyBindings(QKeySequence.Redo)
+                                              + [QKeySequence("Ctrl+Y"), QKeySequence("Ctrl+Shift+Z")]))
+        self._redo_action = redo_action
         redo_action.setEnabled(False)
         redo_action.triggered.connect(self._redo)
         self._undo_stack.canRedoChanged.connect(redo_action.setEnabled)
@@ -363,6 +380,7 @@ class MainWindow(DataToolsMixin, ShapeOpsMixin, ExtensionsMixin, FeaturesMixin, 
     def _setup_toolbar(self):
         """Setup the left toolbar."""
         toolbar = QToolBar("Tools")
+        toolbar.setObjectName("ToolsToolBar")  # saveState/restoreState need names
         toolbar.setMovable(False)
         toolbar.setOrientation(Qt.Vertical)
         self.addToolBar(Qt.LeftToolBarArea, toolbar)
@@ -413,6 +431,7 @@ class MainWindow(DataToolsMixin, ShapeOpsMixin, ExtensionsMixin, FeaturesMixin, 
         
         # Class panel
         self._class_dock = QDockWidget("Classes", self)
+        self._class_dock.setObjectName("ClassesDock")
         self._class_dock.setFeatures(dock_features)
         self._class_dock.setAllowedAreas(Qt.AllDockWidgetAreas)
         self._class_panel = ClassPanel()
@@ -421,6 +440,7 @@ class MainWindow(DataToolsMixin, ShapeOpsMixin, ExtensionsMixin, FeaturesMixin, 
         
         # Annotation panel
         self._annotation_dock = QDockWidget("Annotations", self)
+        self._annotation_dock.setObjectName("AnnotationsDock")
         self._annotation_dock.setFeatures(dock_features)
         self._annotation_dock.setAllowedAreas(Qt.AllDockWidgetAreas)
         self._annotation_panel = AnnotationPanel()
@@ -429,6 +449,7 @@ class MainWindow(DataToolsMixin, ShapeOpsMixin, ExtensionsMixin, FeaturesMixin, 
         
         # Properties panel
         self._properties_dock = QDockWidget("Properties", self)
+        self._properties_dock.setObjectName("PropertiesDock")
         self._properties_dock.setFeatures(dock_features)
         self._properties_dock.setAllowedAreas(Qt.AllDockWidgetAreas)
         self._properties_panel = PropertiesPanel()
@@ -437,6 +458,7 @@ class MainWindow(DataToolsMixin, ShapeOpsMixin, ExtensionsMixin, FeaturesMixin, 
         
         # YOLO panel
         self._yolo_dock = QDockWidget("YOLO", self)
+        self._yolo_dock.setObjectName("YoloDock")
         self._yolo_dock.setFeatures(dock_features)
         self._yolo_dock.setAllowedAreas(Qt.AllDockWidgetAreas)
         self._yolo_panel = YoloPanel()
@@ -452,6 +474,7 @@ class MainWindow(DataToolsMixin, ShapeOpsMixin, ExtensionsMixin, FeaturesMixin, 
         # SAM3 panel
         from .widgets.sam3_panel import Sam3Panel
         self._sam3_dock = QDockWidget("SAM3", self)
+        self._sam3_dock.setObjectName("Sam3Dock")
         self._sam3_dock.setFeatures(dock_features)
         self._sam3_dock.setAllowedAreas(Qt.AllDockWidgetAreas)
         self._sam3_panel = Sam3Panel()
@@ -590,7 +613,8 @@ class MainWindow(DataToolsMixin, ShapeOpsMixin, ExtensionsMixin, FeaturesMixin, 
             geometry = self._settings.value("geometry")
             if geometry:
                 self.restoreGeometry(geometry)
-            
+                self._ensure_on_screen()
+
             state = self._settings.value("windowState")
             if state:
                 self.restoreState(state)
@@ -609,11 +633,25 @@ class MainWindow(DataToolsMixin, ShapeOpsMixin, ExtensionsMixin, FeaturesMixin, 
             # Clear the corrupted setting
             self._settings.remove("lastProject")
     
+    def _ensure_on_screen(self):
+        """A window saved on a monitor that is gone is moved back onto the primary screen."""
+        from PySide6.QtGui import QGuiApplication
+        frame = self.frameGeometry()
+        visible = any(s.availableGeometry().intersected(frame).width() >= 100
+                      and s.availableGeometry().intersected(frame).height() >= 100
+                      for s in QGuiApplication.screens())
+        if not visible and QGuiApplication.primaryScreen():
+            area = QGuiApplication.primaryScreen().availableGeometry()
+            self.resize(min(self.width(), area.width()), min(self.height(), area.height()))
+            self.move(area.center() - self.rect().center())
+            log.warning("Saved window position was off-screen; moved to the primary screen")
+
     def _save_state(self):
         """Save application state."""
         self._settings.setValue("geometry", self.saveGeometry())
         self._settings.setValue("windowState", self.saveState())
         self._save_extension_state()
+        self._save_model_panels()
         
         if self._project and self._project_file_path:
             self._settings.setValue("lastProject", self._project_file_path)
@@ -650,6 +688,8 @@ class MainWindow(DataToolsMixin, ShapeOpsMixin, ExtensionsMixin, FeaturesMixin, 
         """
         if self._current_tool:
             self._current_tool.cancel()
+        if project is not self._project:
+            self._close_tool_windows()  # They hold the old project and send its image indices
         self._autosave_timer.stop()
         self._undo_stack.clear()  # Commands refer to the old project's images
         self._project = project
@@ -668,6 +708,21 @@ class MainWindow(DataToolsMixin, ShapeOpsMixin, ExtensionsMixin, FeaturesMixin, 
         self._start_autosave()
         if project.load_warnings:
             self._show_load_warnings(project.load_warnings)
+
+    def _show_tool_window(self, dialog):
+        """Show a non-modal tool window that works on the open project (closed when another opens)."""
+        from shiboken6 import isValid
+        windows = [w for w in getattr(self, "_tool_windows", []) if isValid(w)]
+        windows.append(dialog)
+        self._tool_windows = windows
+        dialog.show()
+
+    def _close_tool_windows(self):
+        from shiboken6 import isValid
+        for window in getattr(self, "_tool_windows", []):
+            if isValid(window) and window.isVisible():
+                window.close()  # QDialog.close -> reject(): stops their background work
+        self._tool_windows = []
 
     def _show_load_warnings(self, warnings: list):
         shown = warnings[:15]
@@ -1613,9 +1668,40 @@ class MainWindow(DataToolsMixin, ShapeOpsMixin, ExtensionsMixin, FeaturesMixin, 
             + f"\nval: {counts['val']}\ntest: {counts['test']}"
         )
     
+    def _confirm_export_labels(self, title: str) -> bool:
+        """
+        Before an export: unaccepted proposals are left out. Stop when that leaves
+        nothing, say so when it leaves some out. True = go ahead.
+        """
+        from .io.dataset_split import proposal_only_images, proposals_hint
+        if not self._project or not self._project.images:
+            QMessageBox.information(self, title, "No images to export.")
+            return False
+        self._commit_tool_work()
+        accepted = sum(len(img.labels) for img in self._project.images)
+        proposals = sum(1 for img in self._project.images for a in img.annotations if a.is_proposed)
+        if not accepted and proposals:
+            QMessageBox.warning(self, title, "Nothing to export: no labels have been accepted yet.\n\n"
+                                + proposals_hint(self._project))
+            return False
+        if not accepted:
+            return QMessageBox.question(
+                self, title, "There are no labels. Export the images without labels anyway?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
+        if proposals:
+            n_images, _ = proposal_only_images(self._project)
+            extra = f" {n_images} image(s) have nothing but proposals." if n_images else ""
+            return QMessageBox.question(
+                self, title,
+                f"{proposals} proposal(s) have not been accepted and will be left out.{extra}\n\n"
+                "Export the accepted labels anyway? (Review → Accept Proposals && Next, or Accept All "
+                "Proposals in Project, accepts them.)",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes) == QMessageBox.Yes
+        return True
+
     def _export_coco(self):
         """Export to COCO JSON."""
-        if not self._project:
+        if not self._confirm_export_labels("Export COCO JSON"):
             return
 
         # With keypoint instances, show what will happen to them first
@@ -1910,6 +1996,32 @@ class MainWindow(DataToolsMixin, ShapeOpsMixin, ExtensionsMixin, FeaturesMixin, 
                     setattr(settings, f.name, self._settings.value(key, default, type=type(default)))
                 except (TypeError, ValueError):
                     pass  # Keep the default for unreadable values
+
+    def _restore_model_panels(self):
+        """YOLO panel settings (model, thresholds, tiles) and the SAM 3 text confidence from last time."""
+        settings = self._yolo_panel.get_settings()
+        changed = False
+        for f in fields(settings):
+            key = f"yolo/{f.name}"
+            if self._settings.contains(key):
+                default = getattr(settings, f.name)
+                try:
+                    value = self._settings.value(key, default, type=type(default))
+                except (TypeError, ValueError):
+                    continue
+                if f.name == "weights_path" and value and not Path(value).is_file():
+                    continue  # Moved or deleted since: don't offer a dead path
+                setattr(settings, f.name, value)
+                changed = True
+        if changed:
+            self._yolo_panel.set_settings(settings)
+        self._sam3_panel.set_confidence(self._sam3_text_settings.confidence)
+
+    def _save_model_panels(self):
+        for f in fields(self._yolo_panel.get_settings()):
+            self._settings.setValue(f"yolo/{f.name}", getattr(self._yolo_panel.get_settings(), f.name))
+        self._sam3_text_settings.confidence = self._sam3_panel.get_confidence()
+        self._save_sam_settings()
 
     def _save_sam_settings(self):
         for prefix, attr in self._SAM_SETTINGS_PREFIXES:

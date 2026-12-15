@@ -154,8 +154,10 @@ class DataToolsMixin:
 
     # -- tiled export ------------------------------------------------------------------
     def _export_tiles(self):
-        if not self._project or not any(img.labels for img in self._project.images):
+        if self._project and not any(img.annotations for img in self._project.images):
             QMessageBox.information(self, "Export Tiles", "There are no labels to export.")
+            return
+        if not self._confirm_export_labels("Export YOLO Tiles"):
             return
         dialog = QDialog(self)
         dialog.setWindowTitle("Export YOLO Tiles")
@@ -306,7 +308,7 @@ class DataToolsMixin:
         dialog.image_activated.connect(self._go_to_image)
         dialog.tag_requested.connect(self._tag_images)
         self._similarity_dialog = dialog
-        dialog.show()
+        self._show_tool_window(dialog)
 
     def _show_tag_predict(self, weights: str = ""):
         if not self._project or not self._project.images:
@@ -318,7 +320,7 @@ class DataToolsMixin:
         dialog.image_activated.connect(self._go_to_image)
         dialog.apply_requested.connect(self._apply_predicted_tags)
         self._tag_predict_dialog = dialog
-        dialog.show()
+        self._show_tool_window(dialog)
 
     def _apply_predicted_tags(self, assignments: dict, replace: bool = False):
         """{image index: tag} from a classifier, as one undo step; new tags get defined."""
@@ -356,7 +358,7 @@ class DataToolsMixin:
         dialog.go_to.connect(self._go_to_issue)
         dialog.add_proposals.connect(lambda index, preds: self._add_proposals(index, preds, "YOLO (review)"))
         self._error_finder_dialog = dialog
-        dialog.show()
+        self._show_tool_window(dialog)
 
     def _go_to_issue(self, index: int, annotation_id: str):
         self._go_to_image(index)

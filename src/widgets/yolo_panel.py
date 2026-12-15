@@ -174,7 +174,14 @@ class YoloPanel(QWidget):
         layout.addStretch()
     
     def _load_settings(self):
-        """Load settings into UI."""
+        """Load settings into UI (each field's change signal would otherwise copy the half-loaded form back)."""
+        self._loading = True
+        try:
+            self._fill_form()
+        finally:
+            self._loading = False
+
+    def _fill_form(self):
         self._weights_edit.setText(self._settings.weights_path)
         
         idx = self._device_combo.findText(self._settings.device)
@@ -206,6 +213,8 @@ class YoloPanel(QWidget):
     
     def _on_settings_changed(self):
         """Update settings from UI."""
+        if getattr(self, "_loading", False):
+            return
         self._settings.weights_path = self._weights_edit.text()
         self._settings.device = self._device_combo.currentText()
         self._settings.half_precision = self._fp16_check.isChecked()
@@ -229,6 +238,7 @@ class YoloPanel(QWidget):
         """Set settings from external source."""
         self._settings = settings
         self._load_settings()
+        self.settings_changed.emit(self._settings)
     
     def set_weights_path(self, path: str):
         """Use these weights for prediction (e.g. a model just trained in the app)."""

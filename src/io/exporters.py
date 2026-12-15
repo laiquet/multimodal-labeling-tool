@@ -46,6 +46,20 @@ def _coco_file_names(images: Sequence[ImageEntry]) -> List[str]:
         return [Path(img.path).as_posix() for img in images]
 
 
+def parse_class_id(token: str) -> int:
+    """
+    A YOLO class id: "0", or a whole number written as a float ("0.0",
+    "1.000") as some scripts save labels. Raises ValueError otherwise.
+    """
+    try:
+        return int(token)
+    except ValueError:
+        value = float(token)
+        if not value.is_integer() or value < 0:
+            raise ValueError(f"invalid class id: {token!r}") from None
+        return int(value)
+
+
 class YOLOExporter:
     """
     Export annotations to YOLO format.
@@ -282,7 +296,7 @@ class YOLOExporter:
                     continue
                 
                 try:
-                    class_id = int(parts[0])
+                    class_id = parse_class_id(parts[0])
                     discovered_class_ids.add(class_id)
                     values = [float(v) for v in parts[1:]]
                 except ValueError as ve:
@@ -396,10 +410,14 @@ class YOLOExporter:
                 if len(parts) != 9:  # class_id + 4 pairs of x,y
                     continue
                 
-                class_id = int(parts[0])
+                try:
+                    class_id = parse_class_id(parts[0])
+                    values = [float(v) for v in parts[1:]]
+                except ValueError as ve:
+                    log.debug(f"[YOLO OBB Import] parse error: {ve}")
+                    continue
                 discovered_class_ids.add(class_id)
-                values = [float(v) for v in parts[1:]]
-                
+
                 # Denormalize 4 corner points
                 points = []
                 for i in range(0, 8, 2):

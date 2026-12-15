@@ -489,13 +489,11 @@ class KeypointsMixin:
         self._export_with_split("Export YOLO Pose", "pose", pose_options=dialog.options)
 
     def _export_keypoints(self, target: str):
-        if not self._project or not self._project.images:
-            QMessageBox.information(self, "Export", "No images to export.")
-            return
-        self._commit_tool_work()
         from .widgets.keypoint_widgets import PoseExportDialog, FORMAT_TITLES
         from .io import keypoint_io
         title = f"Export {FORMAT_TITLES[target]}"
+        if not self._confirm_export_labels(title):
+            return
         dialog = PoseExportDialog(self._project, target, self)
         dialog.issue_activated.connect(self._go_to_image_by_name)
         if dialog.exec() != PoseExportDialog.Accepted:

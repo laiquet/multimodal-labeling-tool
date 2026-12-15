@@ -107,11 +107,20 @@ def main():
     app = setup_application()
     setup_logging()  # After the app exists: the log folder comes from its name
     
+    from . import startup_guard
+    # A start that crashed or froze last time: offer to skip the last project / reset settings
+    settings = startup_guard.before_window()
+    watchdog = startup_guard.FreezeWatchdog(app)  # Logs where it hangs if the window freezes
+
     from .main_window import MainWindow
     window = MainWindow()
     window.show()
-    
-    sys.exit(app.exec())
+    startup_guard.after_window_shown(settings)
+
+    code = app.exec()
+    watchdog.stop()
+    startup_guard.mark_started(settings)  # Closed normally, even within the first seconds
+    sys.exit(code)
 
 
 if __name__ == "__main__":

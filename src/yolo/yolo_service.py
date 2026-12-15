@@ -14,7 +14,7 @@ from enum import Enum
 try:
     from ultralytics import YOLO
     YOLO_AVAILABLE = True
-except ImportError as e:
+except Exception as e:  # ImportError, or OSError when torch's DLLs are blocked/broken
     YOLO_AVAILABLE = False
     YOLO = None
     log.warning(f"YOLO import failed: {e}")
@@ -165,7 +165,7 @@ class YoloService:
                     if not torch.cuda.is_available():
                         log.warning("CUDA not available, using CPU")
                         device = "cpu"
-                except ImportError:
+                except Exception:
                     device = "cpu"
             
             kind = "pose" if self._is_pose else "segmentation" if self._is_segmentation else task
