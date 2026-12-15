@@ -31,6 +31,15 @@ class PlotEntry:
     height: int = 0
 
 
+def _has_content(path: str) -> bool:
+    """True if the label file has any non-blank line."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return any(line.strip() for line in f)
+    except OSError:
+        return False
+
+
 class _PreviewView(QGraphicsView):
     """Image preview with wheel zoom; double-click fits the image."""
 
@@ -421,6 +430,10 @@ class PlotDialog(QDialog):
                             entry.label_path, size.width(), size.height(), names)
                     except Exception as e:  # Malformed file: show it, keep going
                         entry.error = f"label error: {e}"
+                    else:
+                        if not entry.annotations and _has_content(entry.label_path):
+                            # Lines were there but none could be read: say so, don't show "(0)"
+                            entry.error = "label file could not be read"
             entries.append(entry)
         progress.setValue(len(images))
         return entries

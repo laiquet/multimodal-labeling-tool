@@ -62,6 +62,7 @@ def uncertainty_order(images) -> List[int]:
 
 class ImagesPanel(QWidget):
     image_activated = Signal(int)  # Project image index
+    review_requested = Signal()    # "Review N proposals" clicked
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -78,7 +79,18 @@ class ImagesPanel(QWidget):
         layout.addWidget(self._progress)
         self._counts = QLabel("")
         self._counts.setStyleSheet("color: #888; font-size: 11px;")
+        self._counts.setWordWrap(True)
+        self._counts.setToolTip("Labelled = images with accepted labels (what exports and training use).\n"
+                                "Proposals from models only count once they are accepted.")
         layout.addWidget(self._counts)
+        self._review_link = QLabel()
+        self._review_link.setTextFormat(Qt.RichText)
+        self._review_link.setStyleSheet("font-size: 11px;")
+        self._review_link.setToolTip("Show the images with proposals, least confident first, and open the "
+                                     "first.\nY accepts an image's proposals and moves on, N rejects them.")
+        self._review_link.linkActivated.connect(lambda _link: self.review_requested.emit())
+        self._review_link.hide()
+        layout.addWidget(self._review_link)
 
         row = QHBoxLayout()
         self._filter = QComboBox()
@@ -181,9 +193,15 @@ class ImagesPanel(QWidget):
         reviewed = statuses.count(STATUS_REVIEWED)
         self._progress.setMaximum(max(1, len(images)))
         self._progress.setValue(reviewed)
-        labelled = sum(1 for img in images if img.annotations)
+        labelled = sum(1 for img in images if img.labels)
         proposals = statuses.count(STATUS_PROPOSALS)
+        waiting = sum(1 for img in images for a in img.annotations if a.label_status == LabelStatus.PROPOSED)
         self._counts.setText(f"{len(images)} images · {labelled} labelled · {proposals} with proposals")
+        if waiting:
+            on = sum(1 for img in images if any(a.label_status == LabelStatus.PROPOSED for a in img.annotations))
+            self._review_link.setText(f"<a href='review' style='color:#F5A623'>Review {waiting} proposal(s) "
+                                      f"on {on} image(s) →</a>")
+        self._review_link.setVisible(bool(waiting))
 
         order = uncertainty_order(images) if self._sort.currentData() == SORT_UNCERTAIN else range(len(images))
         accept = FILTERS[self._filter.currentIndex()][1]

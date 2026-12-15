@@ -125,6 +125,7 @@ class FeaturesMixin:
         self._images_dock.setWidget(self._images_panel)
         self.addDockWidget(Qt.LeftDockWidgetArea, self._images_dock)
         self._images_panel.image_activated.connect(self._go_to_image)
+        self._images_panel.review_requested.connect(self._start_proposal_review)
         self._view_menu.addAction(self._images_dock.toggleViewAction())
 
         # Rebuilding the list on every vertex drag would be wasteful: batch refreshes
@@ -478,7 +479,7 @@ class FeaturesMixin:
         dialog = LabelCheckDialog(self._project, self)
         dialog.setAttribute(Qt.WA_DeleteOnClose)
         dialog.issue_activated.connect(self._go_to_issue)
-        dialog.show()
+        self._show_tool_window(dialog)
 
     def _go_to_issue(self, image_index: int, ann_id: str):
         self._go_to_image(image_index)
@@ -491,7 +492,7 @@ class FeaturesMixin:
         dialog.setAttribute(Qt.WA_DeleteOnClose)
         dialog.image_activated.connect(self._go_to_image)
         dialog.merge_requested.connect(self._merge_consensus)
-        dialog.show()
+        self._show_tool_window(dialog)
 
     def _show_stats(self):
         if not self._project or not self._project.images:

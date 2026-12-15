@@ -21,9 +21,11 @@ _SAM2_CACHE_DIR = Path.home() / ".cache" / "image-annotator" / "sam2"
 try:
     import torch
     TORCH_AVAILABLE = True
-except ImportError:
+except Exception as e:  # ImportError, or OSError when a DLL is blocked/broken
     TORCH_AVAILABLE = False
     torch = None
+    if not isinstance(e, ImportError):
+        log.warning(f"torch could not be loaded, SAM disabled: {e}")
 
 # Original SAM (segment-anything)
 SAM_AVAILABLE = False

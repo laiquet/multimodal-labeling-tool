@@ -416,6 +416,9 @@ class InferencePage(QWidget):
         if not self._preds["A"]:
             error(self, "Run the model first.")
             return
+        # Look the image up again: another project may have been opened since it was loaded here
+        self._project_index = project_index_by_path(host.get_project()).get(
+            str(Path(self._path).resolve()).lower()) if self._path else None
         if self._project_index is None or host.add_proposals is None:
             error(self, "This image is not part of the open annotation project.")
             return

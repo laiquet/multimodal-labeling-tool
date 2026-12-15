@@ -37,15 +37,15 @@ A professional desktop image annotation tool built with PySide6, featuring manua
 - **Schema changes keep your work** — renaming, reordering, adding or removing keypoints updates the existing instances (undoable); changing an instance's class keeps the keypoints with the same names
 - **Convert** a box, polygon or oriented box into a keypoint instance (**Edit → Convert Selected Shape → To Keypoint Instance**), e.g. to add keypoints to YOLO detections
 - **Exports**: YOLO Pose (`x y` or `x y visibility`, `kpt_shape`, `flip_idx`, `kpt_names`, train/val/test split), COCO keypoints, CVAT XML 1.1 (skeletons), Datumaro, and plain JSON / CSV (pixel coordinates, names, visibility, image size, instance and object IDs). A check runs before each export: errors (e.g. classes with different keypoint counts for YOLO) block it, warnings (points outside the image or box, instances without points, missing points in the `x y` format) are listed and double-click to the image
-- **YOLO pose models** — **Data → Train YOLO → Pose / keypoints** trains one; its predictions (YOLO panel or Batch Auto-Label) come back as keypoint proposals; **File → Import → YOLO Pose Labels** reads existing pose labels
+- **YOLO pose models** — **Data → Train → Train YOLO → Pose / keypoints** trains one; its predictions (YOLO panel or Batch Auto-Label) come back as keypoint proposals; **File → Import → YOLO Pose Labels** reads existing pose labels
 - Keypoints are drawn in **Plot Labeled Images** and checked by **Review → Check Labels** (no schema, wrong count, no / missing points, points outside the box), and they rotate with the image
 
 ### Attributes, Tags and Teamwork
 - **Class attributes** (**Edit → Class Attributes**) — typed fields per class (yes/no, choice, number, text) with defaults and "required"; edited in the Properties panel, checked by Check Labels and exported (COCO, CVAT, Datumaro, JSON/CSV, measurements CSV)
 - **Image tags** — Tags panel (e.g. *blurry*, *exclude*, *night*); filter the Images panel by tag; exported with the images
 - **Annotator name** (**Edit → Annotator Name**) — new shapes, accepted proposals and reviewed images record who did them; Dataset Statistics shows per-annotator counts
-- **Assign images** (**Review → Assign Images to Annotators**) — share the images round robin or in consecutive blocks; each person filters the Images panel by *My images* and jumps with **Review → Next Image Assigned to Me** (Ctrl+J)
-- **Consensus** — **Review → Compare Annotators → Merge B into the Project** keeps your labels, adds the other annotator's extra objects and their version of every disagreement (class or outline) as proposals named after the disagreement, and tags those images *needs-consensus*; settle them with Accept/Reject Proposals. One undo step
+- **Assign images** (**Review → Team → Assign Images to Annotators**) — share the images round robin or in consecutive blocks; each person filters the Images panel by *My images* and jumps with **Review → Team → Next Image Assigned to Me** (Ctrl+J)
+- **Consensus** — **Review → Team → Compare Annotators → Merge B into the Project** keeps your labels, adds the other annotator's extra objects and their version of every disagreement (class or outline) as proposals named after the disagreement, and tags those images *needs-consensus*; settle them with Accept/Reject Proposals. One undo step
 
 ### View
 - **Image Adjustments** panel — brightness, contrast, gamma, local contrast (CLAHE), invert, and window/level for 16-bit images; display only (exports and models see the original)
@@ -81,18 +81,20 @@ A professional desktop image annotation tool built with PySide6, featuring manua
 - **Tiles (small objects)** in the YOLO panel — predict on overlapping tiles (and optionally the whole image) and merge; **File → Export → YOLO Tiles** writes a matching tiled training set
 
 ### Batch Auto-Labelling and Review
-- **Data → Batch Auto-Label** runs YOLO or SAM 3 text prompts over all images (or only unlabelled ones, or from the current image on) in the background; results are proposals, never accepted automatically
+- **Data → Auto-Label → Batch Auto-Label** runs YOLO or SAM 3 text prompts over all images (or only unlabelled ones, or from the current image on) in the background; results are proposals, never accepted automatically
 - **Review → Accept Proposals & Next** (Y) / **Reject Proposals & Next** (N) mark the image reviewed and jump to the next one
-- **Images panel** — every image with its status (○ to do, ◐ proposals, ● labelled, ✔ reviewed), filters, file-name search and a review progress bar
+- **Images panel** — every image with its status (○ to do, ◐ proposals, ● labelled, ✔ reviewed), filters, file-name search and a review progress bar. *Labelled* counts accepted labels only; when proposals are waiting, a **Review N proposals on M images →** link under the counts starts reviewing them
+- **Review → Accept All Proposals in Project** accepts every proposal at once (one undo step)
 - **Active learning** — sort the Images panel by *Least confident first* so the images where the model is least sure get reviewed first
 - **SAM → Propagate Selected Shape to Next Images** follows an object through an image sequence with SAM (each frame is prompted with the box from the previous one) and gives it the same object ID
 
 ### Quality and Review Tools
 - **Review → Check Labels** — empty images, tiny / degenerate / duplicate shapes, shapes outside the image, unknown and rare classes, unreviewed proposals; double-click to jump to a problem
-- **Review → Compare Annotators** — agreement between two label sets (precision, recall, F1, mean IoU, class disagreements per image), exportable to CSV
+- **Review → Team → Compare Annotators** — agreement between two label sets (precision, recall, F1, mean IoU, class disagreements per image), exportable to CSV
 - **Review → Find Label Errors with a Model** — runs a YOLO model over the project and lists likely mistakes: objects the model finds that aren't labelled, class disagreements, outlines that differ, labels the model can't find; add the missed ones as proposals
-- **Data → Find Similar Images / Near-Duplicates** — CLIP (or fast colour/layout) features; images like the current one, groups of near-duplicates, and **Tag Duplicates** to keep them out of training
-- **Data → Dataset Statistics** — objects per class and type, object sizes, objects per image, per annotator and per tag (charts can be saved)
+- **Data → Explore → Find Similar Images / Near-Duplicates** — CLIP (or fast colour/layout) features; images like the current one, groups of near-duplicates, and **Tag Duplicates** to keep them out of training
+- **Data → Explore → Dataset Statistics** — objects per class and type, object sizes, objects per image, per annotator and per tag (charts can be saved)
+- **Exports warn about proposals** — COCO, keypoint and tile exports say how many proposals are not accepted (and are left out) before writing, and refuse a project that has only proposals
 - **Undo for vertex edits** — moving, adding and removing vertices and brush strokes can be undone (Ctrl+Z)
 
 ### Measurement
@@ -104,15 +106,15 @@ A professional desktop image annotation tool built with PySide6, featuring manua
 - **Measure → Measurement Report (HTML)** — summary per class and growth curves of objects followed across images (object IDs), with charts, in one self-contained file
 
 ### Training
-- **Data → Train YOLO** — exports a train/val/test split of the accepted labels, trains an Ultralytics YOLO model (segmentation, detection, oriented boxes or pose / keypoints) in a separate process with a live log and charts, and hands the trained model to the YOLO panel for the next round of auto-labelling. *Only images marked reviewed* trains on checked labels
+- **Data → Train → Train YOLO** — exports a train/val/test split of the accepted labels, trains an Ultralytics YOLO model (segmentation, detection, oriented boxes or pose / keypoints) in a separate process with a live log and charts, and hands the trained model to the YOLO panel for the next round of auto-labelling. *Only images marked reviewed* trains on checked labels
 - **Augmentation (extend the training set)** — in Train YOLO and every export with a train/val/test split, tick *Extend the training set* and **Configure...** Roboflow-style transforms, with a live preview of augmented samples and their labels:
   - *Outputs per image* (1–50 augmented copies of each training image, besides the original); each copy draws its own random values within the ranges
   - *Geometric:* flip (horizontal / vertical), 90° rotate (clockwise, counter-clockwise, upside down), crop (random zoom in), rotation ±°, shear ±° (horizontal / vertical), mosaic (2 × 2 with other training images)
   - *Photometric:* grayscale (% of outputs), hue ±°, saturation ±%, brightness ±%, exposure ±%, blur, motion blur, noise (% of pixels), cutout
   - Presets: light, medium, top-down / microscopy (any orientation), small objects (mosaic)
   - Labels are transformed exactly (polygons with holes, boxes, oriented boxes, keypoints, lines, points) and clipped to the image; mirroring swaps left/right keypoints. Only the training split is augmented: validation and test stay real images. Copies are named `<image>_aug1...`, the settings are saved as `augmentation.json`, and the same seed gives the same dataset
-- **Image classification from tags** — Train YOLO → *Classification (image tags)* trains a YOLO classifier on images carrying exactly one tag; **Data → Suggest Image Tags with a Classifier** then suggests a tag for the other images, to tick and apply (one undo step)
-- **Data → Retrain & Propose** — the labelling loop in one step: fine-tune the model in use on the reviewed labels, then propose labels on every image that has none
+- **Image classification from tags** — Train YOLO → *Classification (image tags)* trains a YOLO classifier on images carrying exactly one tag; **Data → Auto-Label → Suggest Image Tags with a Classifier** then suggests a tag for the other images, to tick and apply (one undo step)
+- **Data → Auto-Label → Retrain & Propose** — the labelling loop in one step: fine-tune the model in use on the reviewed labels, then propose labels on every image that has none
 
 ### Vertex Editing (All Annotation Types)
 - **Polygons** — Drag vertices to reshape, double-click edge to add vertex, right-click vertex to remove (min 3 vertices enforced)
@@ -121,7 +123,7 @@ A professional desktop image annotation tool built with PySide6, featuring manua
 
 ### Plot Labeled Images
 - Draw polygon, bounding box and oriented box labels on images and browse them in the app
-- Accessible via **Plot → Plot Labeled Images** (Ctrl+Shift+P)
+- Accessible via **Data → Explore → Plot Labeled Images** (Ctrl+Shift+P)
 - Reads YOLO `.txt` (detection, segmentation, OBB) and SAM 2 `.json` labels, or the open project's annotations
 - Class names from `labelmap.txt` / `classes.txt`, adjustable line width and fill opacity
 - Size lines across each object's center: width/height along the image axes, or length/breadth along the object; in mm when a scale is set
@@ -148,7 +150,7 @@ A professional desktop image annotation tool built with PySide6, featuring manua
 - **Portable projects** — Image paths are stored relative to the project file (plus the absolute path as a fallback), so a folder holding the project and its images can be moved or shared
 - **Tolerant loading** — A damaged annotation or image entry is skipped and reported instead of making the whole project unloadable
 - **EXIF orientation** — Phone photos are shown the way they are meant to be (as SAM, YOLO and the exports read them). Projects saved by earlier versions are converted on load
-- **Session persistence** — Window geometry, dock layout, and last opened project are restored between sessions
+- **Session persistence** — Window geometry, dock layout, last opened project and the YOLO / SAM settings (weights, confidence, IoU, tiling, text confidence) are restored between sessions
 - **Logs** — `%APPDATA%/ImageAnnotator/Image Annotator/logs/annotator.log` (set `ANNOTATOR_LOG_LEVEL=DEBUG` for details)
 
 ### Import/Export Formats
@@ -205,7 +207,7 @@ Keypoint coordinates are image pixels with the origin at the image's top-left co
 - **Annotation notes** — Free-text notes field per annotation
 - **Status bar** — Current image index/total, zoom level, save state indicator (green ● = saved, orange ● = unsaved), and SAM device info
 - **Window title** — Shows current project name
-- Toggle dock panel visibility from the View menu
+- Toggle dock panel visibility from **View → Panels**; Keypoints and Image Adjustments start hidden, and **View → Panels → Reset Panel Layout** brings back the default arrangement
 
 ## Installation
 
@@ -269,6 +271,14 @@ pip install ultralytics
 pip install pandas scikit-image
 ```
 
+### If the app does not start or freezes
+
+- **Recovery prompt** — if the last start crashed, froze or was closed while loading, the next start offers *Start Without Last Project* (skips reopening the last project and window layout; everything else is kept), *Reset All Settings* (backed up first) or *Try Again Normally*
+- **Command line** — `python main.py --safe-mode` starts without the last project and layout; `python main.py --reset-settings` backs up and clears all settings
+- **Settings backups** go to `%APPDATA%/ImageAnnotator/Image Annotator/settings-backups/` (`settings-<date>-<time>.ini`); put one back with `python -c "from src.startup_guard import restore_settings_backup; restore_settings_backup(r'<path to .ini>')"`
+- **Freezes are logged** — when the window stops responding for 20 s, the log (`%APPDATA%/ImageAnnotator/Image Annotator/logs/annotator.log`) records where the app was stuck; include it when reporting the problem
+- A window saved on a monitor that is no longer connected is moved back onto the main screen
+
 ## Usage
 
 ```bash
@@ -322,7 +332,7 @@ Run `python main.py plot --help` for all options.
 
 ### Plot Labeled Images
 
-1. Open **Plot → Plot Labeled Images** (Ctrl+Shift+P)
+1. Open **Data → Explore → Plot Labeled Images** (Ctrl+Shift+P)
 2. Choose **Images + label files** and pick an images **Folder...** or individual **Files...**, or choose **Current project's annotations**
 3. Optionally set the **Labels folder** and **Class names** file; otherwise labels are looked up next to the images, in `../labels/` or `labels/`, and class names in a nearby `labelmap.txt` / `classes.txt`
 4. Click **Load & Plot**, then browse with the list or **Previous / Next** (scroll to zoom, double-click to fit)
@@ -344,10 +354,10 @@ Run `python main.py plot --help` for all options.
 
 ### Review Workflow
 
-1. **Data → Batch Auto-Label**: pick YOLO (weights from the YOLO panel) or SAM 3 text prompts and which images to label, then **Start**
+1. **Data → Auto-Label → Batch Auto-Label**: pick YOLO (weights from the YOLO panel) or SAM 3 text prompts and which images to label, then **Start**
 2. Click **Review Proposals**: the Images panel shows images with proposals, least confident first
 3. On each image fix what's wrong (Brush, vertex edits, delete), then press **Y** to accept the rest and go on, or **N** to reject them; **M** toggles "reviewed" without changing proposals
-4. **Review → Check Labels** before exporting; **Data → Train YOLO** to train on the reviewed labels and use the new model for the next batch
+4. **Review → Check Labels** before exporting; **Data → Train → Train YOLO** to train on the reviewed labels and use the new model for the next batch
 
 ### Keypoint Annotation and Pose Training
 
@@ -356,7 +366,7 @@ Run `python main.py plot --help` for all options.
 3. **Enter** finishes the object; the next click starts the next one. Ctrl+click an existing instance to add to it
 4. With that object selected, press **Ctrl+K** again: its keypoints are plotted on it — click pairs of keypoints to draw the skeleton, and drag any keypoint it's missing into place. Click OK: this layout is now the class's template
 5. For every other object: **drag a box around it** with the Keypoints tool — the skeleton appears in the box (drag right-to-left for objects facing the other way) — then drag the points that are off; right-click a hidden one to mark it occluded
-6. **File → Export → YOLO Pose** (or **Data → Train YOLO → Pose / keypoints**) — the check lists anything to fix first
+6. **File → Export → YOLO Pose** (or **Data → Train → Train YOLO → Pose / keypoints**) — the check lists anything to fix first
 
 ### Measuring in Millimetres
 
@@ -395,7 +405,7 @@ Run `python main.py plot --help` for all options.
 | Zoom In | + |
 | Zoom Out | - |
 | Undo | Ctrl+Z |
-| Redo | Ctrl+Y |
+| Redo | Ctrl+Y or Ctrl+Shift+Z |
 | Delete Selected | Delete |
 | Delete All | Ctrl+Shift+Delete |
 | Plot Labeled Images | Ctrl+Shift+P |
@@ -520,7 +530,7 @@ Run `python main.py plot --help` for all options.
 
 ## Training Studio
 
-**Data → Training Studio...** opens a separate window for the full training loop on your annotations:
+**Data → Train → Training Studio...** opens a separate window for the full training loop on your annotations:
 
 - **Datasets:** immutable versions, validation, splits and analytics.
 - **Training:**

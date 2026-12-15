@@ -185,5 +185,5 @@ def _ensure_builtin():
         import torchvision  # noqa: F401
         from .maskrcnn import MaskRcnnAdapter
         register_adapter(MaskRcnnAdapter())
-    except ImportError:
-        pass  # torchvision missing: the adapter is simply not offered
+    except Exception:
+        pass  # torchvision missing or unloadable: the adapter is simply not offered

@@ -25,6 +25,9 @@ def video_predictor_available() -> bool:
         return True
     except ImportError:
         return False
+    except Exception as e:  # e.g. OSError: a torch DLL is blocked or broken
+        log.warning(f"SAM 2 video predictor unavailable: {e}")
+        return False
 
 
 def _candidate_configs(checkpoint: str, override: str = "") -> List[str]:

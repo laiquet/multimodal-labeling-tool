@@ -80,7 +80,7 @@ class Sam3TextService:
                     log.warning("CUDA not available, falling back to CPU")
                     device = "cpu"
                     self.settings.device = device
-            except ImportError:
+            except Exception:
                 device = "cpu"
                 self.settings.device = device
             
