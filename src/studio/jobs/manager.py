@@ -39,6 +39,8 @@ DEFAULT_SETTINGS = {
     "max_cpu_jobs": 1,
     "allow_gpu_sharing": False,
     "python": "",                 # interpreter for workers; "" = this one
+    "env_deeplabcut": "",         # python of a DeepLabCut environment; "" = conda env annotator-dlc
+    "env_mmpose": "",             # python of an MMPose environment; "" = conda env annotator-mmpose
     "heartbeat_timeout_s": 120,
 }
 

@@ -181,6 +181,11 @@ def _ensure_builtin():
     register_adapter(YoloAdapter())
     register_adapter(Sam2Adapter())
     register_adapter(RtDetrAdapter())
+    # Pose frameworks in their own environments (studio/envs.py): always listed; training checks the environment
+    from .deeplabcut import DeepLabCutAdapter
+    from .mmpose import MMPoseAdapter
+    register_adapter(DeepLabCutAdapter())
+    register_adapter(MMPoseAdapter())
     try:
         import torchvision  # noqa: F401
         from .maskrcnn import MaskRcnnAdapter

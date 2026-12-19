@@ -621,18 +621,53 @@ class MainWindow(LayoutMixin, DataToolsMixin, ShapeOpsMixin, ExtensionsMixin, Fe
         except Exception as e:
             log.warning("Failed to restore window state: %s", e)
         
-        # Restore last project - wrap in try/except to prevent crash on corrupted data
+        # The last project is not reopened here: offer_last_project() asks once the window is shown
+
+    # What to do with the last project when the app starts: "ask", "always" or "never"
+    STARTUP_REOPEN_KEY = "startup/reopenLastProject"
+
+    def offer_last_project(self):
+        """
+        Called once the window is visible (see app.main): reopens the last
+        project, after asking unless the user chose to always / never reopen it.
+        """
+        last_project = self._settings.value("lastProject") or ""
+        if self._project or not last_project or not Path(last_project).exists():
+            return
+        mode = self._settings.value(self.STARTUP_REOPEN_KEY, "ask", type=str)
+        if mode == "never":
+            return
+        if mode != "always":
+            from PySide6.QtWidgets import QCheckBox
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Question)
+            box.setWindowTitle("Reopen Project")
+            box.setText(f"Reopen the project you had open last time?\n\n{Path(last_project).name}")
+            box.setInformativeText(last_project)
+            reopen = box.addButton("Reopen", QMessageBox.AcceptRole)
+            box.addButton("Start Empty", QMessageBox.RejectRole)
+            box.setDefaultButton(reopen)
+            remember = QCheckBox("Don't ask again (change it in File > Recent Projects > When the App Starts)")
+            box.setCheckBox(remember)
+            box.exec()
+            yes = box.clickedButton() is reopen
+            if remember.isChecked():
+                self._settings.setValue(self.STARTUP_REOPEN_KEY, "always" if yes else "never")
+            if not yes:
+                return
+        self._reopen_last_project(last_project)
+
+    def _reopen_last_project(self, last_project: str):
+        # Wrapped in try/except so corrupted data can't stop the app from starting
         try:
-            last_project = self._settings.value("lastProject")
-            if last_project and Path(last_project).is_file():
+            if Path(last_project).is_file():
                 self._load_project_from_file(last_project)
-            elif last_project and Path(last_project).is_dir():  # Older versions stored the folder
+            elif Path(last_project).is_dir():  # Older versions stored the folder
                 self._load_project_from_path(last_project)
         except Exception as e:
             log.warning("Failed to restore last project: %s", e)
-            # Clear the corrupted setting
             self._settings.remove("lastProject")
-    
+
     def _ensure_on_screen(self):
         """A window saved on a monitor that is gone is moved back onto the primary screen."""
         from PySide6.QtGui import QGuiApplication

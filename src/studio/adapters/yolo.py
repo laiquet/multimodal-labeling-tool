@@ -1,6 +1,6 @@
 """
-Ultralytics YOLO adapter: object detection and instance segmentation
-(plus RT-DETR detection through the same engine).
+Ultralytics YOLO adapter: object detection, instance segmentation and pose
+(keypoint) estimation, plus RT-DETR detection through the same engine.
 
 Verified against ultralytics 8.4.x (cfg/default.yaml): YOLO26 is the current
 generation and the default; YOLO11 and YOLOv8 checkpoints remain supported.
@@ -31,10 +31,15 @@ PARAMS_M = {  # official parameter counts (millions), detect / segment
     "yolov8": {"n": (3.2, 3.4), "s": (11.2, 11.8), "m": (25.9, 27.3), "l": (43.7, 46.0), "x": (68.2, 71.8)},
 }
 FAMILY_LABEL = {"yolo26": "YOLO26", "yolo11": "YOLO11", "yolov8": "YOLOv8"}
-TASK_SUFFIX = {"detect": "", "segment": "-seg"}
+POSE_PARAMS_M = {  # official pose model parameter counts (millions) where published
+    "yolo11": {"n": 2.9, "s": 9.9, "m": 20.9, "l": 26.2, "x": 58.8},
+    "yolov8": {"n": 3.3, "s": 11.6, "m": 26.4, "l": 44.4, "x": 69.4},
+}
+TASK_SUFFIX = {"detect": "", "segment": "-seg", "pose": "-pose"}
 
 DET_METRICS = ["precision", "recall", "f1", "mAP50", "mAP50_95"]
 SEG_METRICS = DET_METRICS + ["mask_precision", "mask_recall", "mask_f1", "mask_mAP50", "mask_mAP50_95"]
+POSE_METRICS = DET_METRICS + ["pose_precision", "pose_recall", "pose_f1", "pose_mAP50", "pose_mAP50_95"]
 
 
 def _p(*a, **k) -> Param:
@@ -113,6 +118,12 @@ def _yolo_params(task: str) -> List[Param]:
            "loss", True, tasks=seg),
         _p("mask_ratio", "Mask downsample ratio", INT, 4, "Training mask resolution = imgsz / ratio.", "loss", True,
            1, 16, tasks=seg),
+        _p("pose", "Keypoint loss gain", FLOAT, 12.0, "Weight of the keypoint location loss.", "loss", True,
+           0.0, 100.0, tasks=["pose"]),
+        _p("kobj", "Keypoint visibility loss gain", FLOAT, 1.0, "Weight of the keypoint objectness (is it "
+           "visible?) loss.", "loss", True, 0.0, 100.0, tasks=["pose"]),
+        _p("rle", "RLE keypoint loss gain", FLOAT, 1.0, "Residual log-likelihood loss gain (YOLO26 pose heads).",
+           "loss", True, 0.0, 100.0, tasks=["pose"]),
     ]
 
 
@@ -180,15 +191,17 @@ class YoloAdapter(ModelAdapter):
 
     def capabilities(self) -> Capabilities:
         return Capabilities(
-            tasks=["detect", "segment"],
-            task_labels={"detect": "Object detection (boxes)", "segment": "Instance segmentation (masks)"},
-            label_kinds={"detect": ["bbox", "polygon", "obb", "keypoints"], "segment": ["polygon", "obb"]},
-            aug_label_types={"detect": ["bbox"], "segment": ["bbox", "mask"]},
+            tasks=["detect", "segment", "pose"],
+            task_labels={"detect": "Object detection (boxes)", "segment": "Instance segmentation (masks)",
+                         "pose": "Pose estimation (keypoints / landmarks)"},
+            label_kinds={"detect": ["bbox", "polygon", "obb", "keypoints"], "segment": ["polygon", "obb"],
+                         "pose": ["keypoints"]},
+            aug_label_types={"detect": ["bbox"], "segment": ["bbox", "mask"], "pose": ["bbox", "keypoints"]},
             class_aware=True, prompt_conditioned=False, supports_resume=True, supports_multi_gpu=True,
             supports_scratch=True, supports_hpo=True,
-            metrics={"detect": DET_METRICS, "segment": SEG_METRICS},
-            primary_metric={"detect": "mAP50_95", "segment": "mask_mAP50_95"},
-            description="Real-time class-aware detection and instance segmentation (Ultralytics).",
+            metrics={"detect": DET_METRICS, "segment": SEG_METRICS, "pose": POSE_METRICS},
+            primary_metric={"detect": "mAP50_95", "segment": "mask_mAP50_95", "pose": "pose_mAP50_95"},
+            description="Real-time class-aware detection, instance segmentation and pose estimation (Ultralytics).",
         )
 
     def variants(self, task: str) -> List[ModelVariant]:
@@ -197,7 +210,8 @@ class YoloAdapter(ModelAdapter):
         for fam in self.families:
             for size, label in SIZES:
                 stem = f"{fam}{size}{suffix}"
-                pm = PARAMS_M[fam][size][0 if task == "detect" else 1]
+                pm = (POSE_PARAMS_M.get(fam, {}).get(size, 0.0) if task == "pose"
+                      else PARAMS_M[fam][size][0 if task == "detect" else 1])
                 arch = f"{fam}{size}{suffix}.yaml"  # Ultralytics picks the scale from the name
                 out.append(ModelVariant(id=stem, label=f"{FAMILY_LABEL[fam]} {label}", weights=f"{stem}.pt",
                                         config=arch, size=size, params_m=pm, family=FAMILY_LABEL[fam],
@@ -252,7 +266,7 @@ class YoloAdapter(ModelAdapter):
         passthrough = ("epochs", "imgsz", "multi_scale", "seed", "deterministic", "workers", "nbs", "save_period",
                        "patience", "rect", "close_mosaic", "fraction", "single_cls", "optimizer", "lr0", "lrf",
                        "momentum", "weight_decay", "warmup_epochs", "warmup_momentum", "warmup_bias_lr", "box",
-                       "cls", "dfl", "cls_pw", "overlap_mask", "mask_ratio")
+                       "cls", "dfl", "cls_pw", "overlap_mask", "mask_ratio", "pose", "kobj", "rle")
         for k in passthrough:
             if k in params and params[k] is not None:
                 args[k] = params[k]
@@ -459,11 +473,13 @@ def _normalise(m: Dict[str, float]):
     mapping = {"metrics/precision(B)": "precision", "metrics/recall(B)": "recall",
                "metrics/mAP50(B)": "mAP50", "metrics/mAP50-95(B)": "mAP50_95",
                "metrics/precision(M)": "mask_precision", "metrics/recall(M)": "mask_recall",
-               "metrics/mAP50(M)": "mask_mAP50", "metrics/mAP50-95(M)": "mask_mAP50_95"}
+               "metrics/mAP50(M)": "mask_mAP50", "metrics/mAP50-95(M)": "mask_mAP50_95",
+               "metrics/precision(P)": "pose_precision", "metrics/recall(P)": "pose_recall",
+               "metrics/mAP50(P)": "pose_mAP50", "metrics/mAP50-95(P)": "pose_mAP50_95"}
     for src, dst in mapping.items():
         if src in m:
             m[dst] = m.pop(src)
-    for pre in ("", "mask_"):
+    for pre in ("", "mask_", "pose_"):
         p, r = m.get(pre + "precision"), m.get(pre + "recall")
         if p is not None and r is not None:
             m[pre + "f1"] = 2 * p * r / (p + r) if (p + r) > 0 else 0.0
@@ -528,6 +544,10 @@ class YoloPredictor:
         out = []
         boxes = r.boxes
         masks = r.masks.data.cpu().numpy() if getattr(r, "masks", None) is not None else None
+        kpts = r.keypoints if getattr(r, "keypoints", None) is not None else None
+        kxy = kpts.xy.cpu().numpy() if kpts is not None else None
+        kconf = kpts.conf.cpu().numpy() if kpts is not None and kpts.conf is not None else None
+        kp_thr = float(o.get("keypoint_conf", 0.5))
         if boxes is None:
             return out
         xyxy = boxes.xyxy.cpu().numpy()
@@ -538,6 +558,16 @@ class YoloPredictor:
             d = {"class_id": int(cls[i]), "class_name": self.names.get(int(cls[i]), str(cls[i])),
                  "confidence": float(confs[i]), "bbox": (x0, y0, x1 - x0, y1 - y0), "shape": "bbox",
                  "mask_area": None}
+            if kxy is not None and i < len(kxy):
+                raw = []
+                for j, (kx, ky) in enumerate(kxy[i]):
+                    c = float(kconf[i][j]) if kconf is not None else 1.0
+                    raw.append([float(kx), float(ky), c])
+                d["shape"] = "keypoints"
+                d["keypoints_xy"] = raw  # every predicted location with its confidence (for evaluation)
+                # The app's convention: visibility 2 = found, 0 = not found (below the keypoint threshold)
+                d["keypoints"] = [[x, y, 2] if c >= kp_thr and (x > 0 or y > 0) else [0.0, 0.0, 0]
+                                  for x, y, c in raw]
             if masks is not None and i < len(masks):
                 m = (masks[i] > 0.5).astype("uint8")
                 ring, rep = mask_to_polygon(m, epsilon=1.0)

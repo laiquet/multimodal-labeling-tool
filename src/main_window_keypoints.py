@@ -533,7 +533,7 @@ class KeypointsMixin:
             QMessageBox.warning(self, "Import", "No image loaded")
             return
         from .io import YOLOExporter
-        from .io.keypoint_io import find_pose_yaml, read_pose_yaml, import_yolo_pose
+        from .io.keypoint_io import find_pose_yaml, read_pose_yaml, import_yolo_pose, parse_skeleton
         image = self._project.current_image
         title = "Import YOLO Pose Labels"
 
@@ -588,7 +588,8 @@ class KeypointsMixin:
                 names = info["kpt_names"].get(idx) or info["kpt_names"].get(str(idx))
                 names = [str(n) for n in names] if names and len(names) == k else [f"kp_{i + 1}" for i in range(k)]
                 flip = [int(i) for i in info["flip_idx"]] if len(info["flip_idx"]) == k else []
-                cls.keypoints = KeypointSchema(names=names, flip_idx=flip)
+                skeleton = [tuple(e) for e in parse_skeleton(info.get("skeleton"), k)]
+                cls.keypoints = KeypointSchema(names=names, flip_idx=flip, skeleton=skeleton)
             elif cls.keypoints.num_keypoints != k:
                 problems.add(f"'{cls.name}' has {cls.keypoints.num_keypoints} keypoints, the file has {k}")
                 continue

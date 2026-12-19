@@ -34,6 +34,7 @@ class GT:
     area: float
     mask: Optional[np.ndarray] = None
     id: str = ""
+    kps: Optional[np.ndarray] = None            # (K, 3) x, y, visibility (pose)
 
 
 @dataclass
@@ -43,6 +44,7 @@ class Det:
     score: float
     area: float
     mask: Optional[np.ndarray] = None
+    kps: Optional[np.ndarray] = None            # (K, 2+) predicted x, y (pose)
 
 
 @dataclass
@@ -65,6 +67,91 @@ def box_iou(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     inter = iw * ih
     union = (a[:, 2] * a[:, 3])[:, None] + (b[:, 2] * b[:, 3])[None] - inter
     return np.where(union > 0, inter / np.maximum(union, 1e-12), 0.0)
+
+
+# COCO person keypoint sigmas; other skeletons use equal sigmas 1/K (as Ultralytics does)
+COCO_KPT_SIGMAS = np.array([.26, .25, .25, .35, .35, .79, .79, .72, .72, .62, .62, 1.07, 1.07, .87, .87, .89, .89]) / 10.0
+OKS_AREA_FACTOR = 0.53  # box area -> object area, as Ultralytics uses for OKS
+
+
+def kpt_sigmas(k: int) -> np.ndarray:
+    return COCO_KPT_SIGMAS if k == 17 else np.ones(k) / k
+
+
+def oks_matrix(dets: Sequence["Det"], gts: Sequence["GT"], sigmas: Optional[np.ndarray] = None) -> np.ndarray:
+    """
+    Object keypoint similarity, shape (len(dets), len(gts)): the COCO formula
+    exp(-d^2 / (2 * area * (2 sigma)^2)) averaged over the ground truth's labelled
+    keypoints, with area = 0.53 * box area (Ultralytics' OKS). A ground truth with
+    no labelled keypoints scores 0 against everything.
+    """
+    out = np.zeros((len(dets), len(gts)))
+    if not len(dets) or not len(gts):
+        return out
+    for j, g in enumerate(gts):
+        gk = np.asarray(g.kps, float) if g.kps is not None else np.zeros((0, 3))
+        vis = gk[:, 2] > 0 if len(gk) else np.zeros(0, bool)
+        if not vis.any():
+            continue
+        s = kpt_sigmas(len(gk)) if sigmas is None else np.asarray(sigmas, float)
+        var = (2 * s) ** 2
+        area = OKS_AREA_FACTOR * g.box[2] * g.box[3] + np.spacing(1)
+        for i, d in enumerate(dets):
+            if d.kps is None or len(d.kps) != len(gk):
+                continue
+            dk = np.asarray(d.kps, float)[:, :2]
+            d2 = ((dk - gk[:, :2]) ** 2).sum(1)
+            out[i, j] = float(np.exp(-d2[vis] / (2 * area * var[vis])).mean())
+    return out
+
+
+def keypoint_errors(images: Sequence["ImageEval"], conf: float, oks_thr: float = 0.5,
+                    pck_frac: float = 0.1) -> Dict[str, Any]:
+    """
+    Landmark accuracy on matched instances: each ground truth is matched to the
+    unmatched detection (score >= conf, same class) with the highest OKS (>= oks_thr).
+    Per keypoint: mean pixel error and PCK (share of labelled keypoints within
+    pck_frac x the longer side of the ground-truth box). Unmatched ground truth
+    counts as missed.
+    """
+    errors: Dict[int, List[float]] = {}
+    hits: Dict[int, List[bool]] = {}
+    matched = missed = 0
+    for im in images:
+        dets = [d for d in im.dets if d.score >= conf]
+        for c in {g.cls for g in im.gts}:
+            g_c = [g for g in im.gts if g.cls == c and g.kps is not None]
+            d_c = sorted((d for d in dets if d.cls == c), key=lambda d: -d.score)
+            oks = oks_matrix(d_c, g_c)
+            used_d = set()
+            for j in np.argsort(-oks.max(0)) if oks.size else range(len(g_c)):
+                best, bi = oks_thr, -1
+                for i in range(len(d_c)):
+                    if i not in used_d and oks[i, j] >= best:
+                        best, bi = oks[i, j], i
+                if bi < 0:
+                    missed += 1
+                    continue
+                used_d.add(bi)
+                matched += 1
+                g, d = g_c[j], d_c[bi]
+                scale = max(g.box[2], g.box[3]) or 1.0
+                for k, (gx, gy, gv) in enumerate(np.asarray(g.kps, float)):
+                    if gv <= 0:
+                        continue
+                    e = float(np.hypot(d.kps[k][0] - gx, d.kps[k][1] - gy))
+                    errors.setdefault(k, []).append(e)
+                    hits.setdefault(k, []).append(e <= pck_frac * scale)
+    k_max = max(errors) + 1 if errors else 0
+    per_err = [float(np.mean(errors[k])) if errors.get(k) else None for k in range(k_max)]
+    per_pck = [float(np.mean(hits[k])) if hits.get(k) else None for k in range(k_max)]
+    all_e = [e for v in errors.values() for e in v]
+    all_h = [h for v in hits.values() for h in v]
+    return {"kp_mean_error_px": float(np.mean(all_e)) if all_e else float("nan"),
+            "kp_median_error_px": float(np.median(all_e)) if all_e else float("nan"),
+            f"kp_pck{pck_frac:g}": float(np.mean(all_h)) if all_h else float("nan"),
+            "kp_per_keypoint_error_px": per_err, "kp_per_keypoint_pck": per_pck,
+            "kp_matched_instances": matched, "kp_missed_instances": missed}
 
 
 def mask_iou_matrix(a: Sequence[np.ndarray], b: Sequence[np.ndarray]) -> np.ndarray:
@@ -149,8 +236,10 @@ def _nanmean_rows(a: np.ndarray) -> np.ndarray:
 
 
 def coco_ap(images: Sequence[ImageEval], num_classes: int, use_masks: bool = False,
-            area: str = "all", max_dets: int = 100) -> Dict[str, Any]:
+            area: str = "all", max_dets: int = 100, use_kps: bool = False) -> Dict[str, Any]:
     """AP per class and IoU threshold. Returns mAP50, mAP75, mAP50_95, per-class AP and PR curves at 0.5.
+
+    use_kps: keypoint AP, matching by OKS instead of IoU (COCO keypoint protocol, thresholds 0.50:0.95).
 
     COCO protocol: at most `max_dets` highest-scoring detections per image and class (pycocotools default 100)."""
     rng = AREA_RANGES[area]
@@ -163,7 +252,9 @@ def coco_ap(images: Sequence[ImageEval], num_classes: int, use_masks: bool = Fal
             d = sorted((x for x in im.dets if x.cls == c), key=lambda x: -x.score)[:max_dets]
             if not g and not d:
                 continue
-            if use_masks:
+            if use_kps:
+                ious = oks_matrix(d, g)
+            elif use_masks:
                 ious = mask_iou_matrix([x.mask for x in d], [x.mask for x in g])
             else:
                 ious = box_iou(np.array([x.box for x in d]).reshape(-1, 4), np.array([x.box for x in g]).reshape(-1, 4))

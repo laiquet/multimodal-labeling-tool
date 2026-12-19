@@ -116,6 +116,9 @@ def main():
     window = MainWindow()
     window.show()
     startup_guard.after_window_shown(settings)
+    # Asks whether to reopen the last project, once the window is on screen
+    from PySide6.QtCore import QTimer
+    QTimer.singleShot(0, window.offer_last_project)
 
     code = app.exec()
     watchdog.stop()

@@ -11,6 +11,9 @@ Model classes are mapped to dataset classes by name, so a model can be
 evaluated on any dataset (e.g. a newly imported annotated set); classes the
 dataset doesn't have are reported and their detections dropped.
 
+Pose models are also scored on their keypoints: OKS-based keypoint AP (the
+COCO keypoint protocol), and mean pixel error / PCK per landmark.
+
 The independent test split is only ever used here (evaluation), never for
 training, early stopping or hyperparameter search.
 """
@@ -24,9 +27,9 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 
 from ..db import new_id
-from ..dataset.manifest import DatasetManifest, KIND_POLYGON, KIND_OBB
+from ..dataset.manifest import DatasetManifest, KIND_POLYGON, KIND_OBB, KIND_KEYPOINTS
 from ..dataset.masks import polygon_to_mask
-from .metrics import GT, Det, ImageEval, coco_ap, operating_point, f1_curve, semantic_scores
+from .metrics import GT, Det, ImageEval, coco_ap, operating_point, f1_curve, semantic_scores, keypoint_errors
 
 
 def split_images(manifest: DatasetManifest, split: str):
@@ -35,9 +38,17 @@ def split_images(manifest: DatasetManifest, split: str):
     return [im for im in manifest.images if im.split == split]
 
 
-def ground_truth(im, use_masks: bool) -> List[GT]:
+def ground_truth(im, use_masks: bool, use_kps: bool = False) -> List[GT]:
     out = []
     for inst in im.instances:
+        if use_kps:
+            # A pose model is trained on keypoint instances only: other shapes aren't its ground truth
+            if inst.kind != KIND_KEYPOINTS:
+                continue
+            kps = np.asarray(inst.keypoints or [], float).reshape(-1, 3)
+            out.append(GT(inst.class_index, tuple(inst.bbox), float(inst.bbox[2] * inst.bbox[3]), None,
+                          inst.instance_id, kps=kps))
+            continue
         mask = None
         if use_masks:
             if inst.kind in (KIND_POLYGON, KIND_OBB) and inst.polygon:
@@ -70,6 +81,7 @@ def evaluate_class_aware(adapter, ws, model: Dict[str, Any], version_id: str, sp
     if not images:
         raise ValueError(f"The '{split}' split of this dataset version is empty")
     use_masks = model["task"] == "segment"
+    use_kps = model["task"] == "pose"
     opts = dict(options)
     opts["conf"] = float(options.get("eval_conf", 0.001))  # low threshold for AP, as COCO / Ultralytics do
 
@@ -92,7 +104,7 @@ def evaluate_class_aware(adapter, ws, model: Dict[str, Any], version_id: str, sp
         preds = predictor.predict(path, conf=opts["conf"], return_masks=use_masks)
         t_total += time.perf_counter() - t0
         shapes[im.image_id] = (im.height, im.width)
-        ev = ImageEval(im.image_id, ground_truth(im, use_masks))
+        ev = ImageEval(im.image_id, ground_truth(im, use_masks, use_kps))
         rec_preds = []
         for p in preds:
             c = mapping.get(int(p["class_id"]))
@@ -109,9 +121,13 @@ def evaluate_class_aware(adapter, ws, model: Dict[str, Any], version_id: str, sp
                     mask = cv2.resize(mask.astype(np.uint8), (im.width, im.height),
                                       interpolation=cv2.INTER_NEAREST).astype(bool)
             area = float(mask.sum()) if mask is not None else float(p["bbox"][2] * p["bbox"][3])
-            ev.dets.append(Det(c, tuple(p["bbox"]), float(p["confidence"]), area, mask))
+            kps = None
+            if use_kps and p.get("keypoints_xy") is not None:
+                kps = np.asarray(p["keypoints_xy"], float).reshape(len(p["keypoints_xy"]), -1)
+            ev.dets.append(Det(c, tuple(p["bbox"]), float(p["confidence"]), area, mask, kps=kps))
             rec_preds.append({"class_index": c, "confidence": float(p["confidence"]),
-                              "bbox": [float(v) for v in p["bbox"]], "points": p.get("points")})
+                              "bbox": [float(v) for v in p["bbox"]], "points": p.get("points"),
+                              "keypoints": p.get("keypoints")})
         evals.append(ev)
         records.append({"image_id": im.image_id, "file_name": im.file_name, "path": path,
                         "project_index": im.project_index, "predictions": rec_preds})
@@ -141,6 +157,12 @@ def evaluate_class_aware(adapter, ws, model: Dict[str, Any], version_id: str, sp
     size_evals = box_evals if use_masks else evals
     for a in ("small", "medium", "large"):
         metrics[f"mAP50_95_{a}"] = coco_ap(size_evals, n_cls, area=a)["mAP50_95"]
+    if use_kps:
+        kp = coco_ap(evals, n_cls, use_kps=True)
+        metrics.update({"kp_" + k: v for k, v in kp.items() if k != "pr_curves"})
+        metrics["kp_pr_curves"] = kp["pr_curves"]
+        metrics.update(keypoint_errors(evals, conf))
+        metrics["keypoint_names"] = {c.index: list(c.keypoint_names) for c in manifest.classes if c.keypoint_names}
     op = operating_point(evals, n_cls, conf, 0.5, use_masks)
     metrics["operating_point"] = {k: v for k, v in op.items() if k != "errors"}
     metrics.update({"precision": op["precision"], "recall": op["recall"], "f1": op["f1"]})
@@ -209,7 +231,8 @@ def run_evaluation_job(ctx) -> Dict[str, Any]:
                kind=metrics.get("kind", "class_aware"), created_at=time.time(), metrics_json=metrics,
                params_json=options, details_path=str(out_dir / "details.json"))
     ctx.db.insert("evaluations", row)
-    summary_keys = ("mAP50", "mAP50_95", "mask_mAP50", "mask_mAP50_95", "precision", "recall", "f1", "mean_iou",
+    summary_keys = ("mAP50", "mAP50_95", "mask_mAP50", "mask_mAP50_95", "kp_mAP50", "kp_mAP50_95",
+                    "kp_mean_error_px", "kp_pck0.1", "precision", "recall", "f1", "mean_iou",
                     "mean_dice", "iou_1pt", "iou_box", "dice_box")
     if p.get("update_model_metrics", True):
         current = dict(model.get("metrics") or {})

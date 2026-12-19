@@ -320,7 +320,7 @@ def yolo_pose_line(ann: KeypointAnnotation, schema: KeypointSchema, class_index:
 
 
 def read_pose_yaml(path: str) -> dict:
-    """kpt_shape, names, flip_idx, kpt_names from a YOLO data.yaml."""
+    """kpt_shape, names, flip_idx, kpt_names and an optional skeleton from a YOLO data.yaml."""
     import yaml
     with open(path, "r", encoding="utf-8-sig") as f:
         data = yaml.safe_load(f) or {}
@@ -328,7 +328,19 @@ def read_pose_yaml(path: str) -> dict:
     if isinstance(names, list):
         names = dict(enumerate(names))
     return {"kpt_shape": data.get("kpt_shape"), "names": {int(k): str(v) for k, v in names.items()},
-            "flip_idx": data.get("flip_idx") or [], "kpt_names": data.get("kpt_names") or {}}
+            "flip_idx": data.get("flip_idx") or [], "kpt_names": data.get("kpt_names") or {},
+            "skeleton": data.get("skeleton") or []}
+
+
+def parse_skeleton(value, k: int) -> List[List[int]]:
+    """Skeleton pairs from a data.yaml / config (0-based; 1-based COCO style is detected); bad pairs dropped."""
+    try:
+        pairs = [[int(a), int(b)] for a, b in (value or [])]
+    except (TypeError, ValueError):
+        return []
+    if pairs and min(min(p) for p in pairs) >= 1 and max(max(p) for p in pairs) == k:
+        pairs = [[a - 1, b - 1] for a, b in pairs]  # 1-based (COCO convention)
+    return [p for p in pairs if 0 <= p[0] < k and 0 <= p[1] < k and p[0] != p[1]]
 
 
 def find_pose_yaml(label_file: str) -> Optional[str]:

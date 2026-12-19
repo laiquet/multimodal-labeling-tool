@@ -280,8 +280,10 @@ def import_yolo(root: Path, class_names: Optional[Sequence[str]] = None,
     names = list(class_names) if class_names else (_read_names(root) or [])
     from ...safety import load_yaml
     kpt_shape = None
+    data_cfg = {}
     if (root / "data.yaml").exists():
-        kpt_shape = (load_yaml(root / "data.yaml") or {}).get("kpt_shape")
+        data_cfg = load_yaml(root / "data.yaml") or {}
+        kpt_shape = data_cfg.get("kpt_shape")
     classes = ClassTable(names)
     report = ImportReport()
     manifest = DatasetManifest(name=root.name)
@@ -345,6 +347,15 @@ def import_yolo(root: Path, class_names: Optional[Sequence[str]] = None,
         manifest.images.append(rec)
         report.images += 1
     if kpt_shape:
-        for c in classes.classes:
-            c.keypoint_names = [f"kp{j}" for j in range(kpt_shape[0])]
+        k = int(kpt_shape[0])
+        names_cfg = data_cfg.get("kpt_names") or {}
+        flip = [int(i) for i in data_cfg.get("flip_idx") or []]
+        from ....io.keypoint_io import parse_skeleton
+        skeleton = parse_skeleton(data_cfg.get("skeleton"), k)
+        for ci, c in enumerate(classes.classes):
+            own = names_cfg.get(ci, names_cfg.get(str(ci))) if isinstance(names_cfg, dict) else names_cfg
+            c.keypoint_names = [str(n) for n in own] if own and len(own) == k else [f"kp{j}" for j in range(k)]
+            c.flip_idx = flip if len(flip) == k else []
+            c.skeleton = skeleton
     return finish(manifest, classes), report
+

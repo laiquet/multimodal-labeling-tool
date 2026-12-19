@@ -156,7 +156,8 @@ def predictions_to_proposals(project, image_index: int, predictions: List[Dict[s
     the GUI uses its own undoable path). class_map(pred) -> (class_id, name, color);
     default maps by class name and creates missing classes.
     """
-    from ..models import (PolygonAnnotation, BBoxAnnotation, AnnotationSource, LabelStatus, ClassDefinition)
+    from ..models import (PolygonAnnotation, BBoxAnnotation, AnnotationSource, LabelStatus, ClassDefinition,
+                          KeypointAnnotation, Keypoint)
     image = project.images[image_index]
 
     def default_map(p):
@@ -175,6 +176,11 @@ def predictions_to_proposals(project, image_index: int, predictions: List[Dict[s
                       mask_area=p.get("mask_area"))
         if p.get("shape") == "polygon" and p.get("points"):
             ann = PolygonAnnotation(points=[tuple(pt) for pt in p["points"]], **fields)
+        elif p.get("shape") == "keypoints" and p.get("keypoints"):
+            x, y, w, h = p["bbox"]
+            ann = KeypointAnnotation(x=x, y=y, width=w, height=h, auto_box=False,
+                                     keypoints=[Keypoint(float(k[0]), float(k[1]), int(k[2])) for k in p["keypoints"]],
+                                     **fields)
         else:
             x, y, w, h = p["bbox"]
             ann = BBoxAnnotation(x=x, y=y, width=w, height=h, **fields)
