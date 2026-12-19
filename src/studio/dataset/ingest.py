@@ -19,6 +19,7 @@ from .converters.common import ImportReport, find_images, new_record, ClassTable
 FORMATS = {
     "images": "Images only (no labels)",
     "yolo": "YOLO (detection / segmentation / OBB / pose)",
+    "dlc": "DeepLabCut project (config.yaml + labeled-data)",
     "coco": "COCO JSON",
     "voc": "Pascal VOC XML",
     "masks_binary": "Binary masks (one PNG per image)",
@@ -43,6 +44,9 @@ def _guess_mask_kind(masks_dir: Path) -> str:
 
 def detect_format(folder: Path) -> str:
     folder = Path(folder)
+    from .converters.dlc import is_dlc_folder
+    if is_dlc_folder(folder):
+        return "dlc"
     if (folder / "data.yaml").exists() or (folder / "labels").is_dir() \
             or any(folder.glob("*/labels")) or any(folder.glob("labels/*")):
         return "yolo"
@@ -91,6 +95,9 @@ def import_any(path: Path, fmt: str = "auto", extract_root: Optional[Path] = Non
                 report.skipped_images += 1
                 report.warn(f"{p.name}: unreadable ({e})")
         return finish(manifest, ClassTable(options.get("class_names") or [])), report
+    if fmt == "dlc":
+        from .converters.dlc import import_dlc
+        return import_dlc(root)
     if fmt == "yolo":
         from .converters.yolo import import_yolo
         return import_yolo(root, options.get("class_names"))

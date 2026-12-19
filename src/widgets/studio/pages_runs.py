@@ -7,12 +7,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QProgressBar, QPushButton, QSpinBox, QSplitter, QTabWidget,
     QVBoxLayout, QWidget,
 )
 
-from .common import (Chart, Table, confirm, error, fill_kv, fmt_duration, fmt_num, fmt_time, kv_table)
+from .common import (Chart, Table, confirm, error, fill_kv, fmt_duration, fmt_num, fmt_time, kv_table,
+                     run_async, show_folder)
 
 
 def _metric_series(rows: List[Dict[str, Any]], keys: List[str]) -> Dict[str, tuple]:
@@ -74,6 +76,7 @@ class ExperimentsPage(QWidget):
                               ("rerun", "Relaunch", self._relaunch), ("hpo", "Optimise...", self._hpo),
                               ("eval", "Evaluate model", self._evaluate), ("tags", "Tags && notes...", self._tags),
                               ("export", "Export config...", self._export_config),
+                              ("report", "Save report", self._save_report),
                               ("compare", "Compare selected", self._compare),
                               ("delete", "Delete...", self._delete)):
             b = QPushButton(text)
@@ -249,7 +252,7 @@ class ExperimentsPage(QWidget):
             log = self.win.jobs.read_log(job["id"], max_bytes=60_000)
             if log != self.log.toPlainText():
                 self.log.setPlainText(log)
-                self.log.moveCursor(self.log.textCursor().End)
+                self.log.moveCursor(QTextCursor.MoveOperation.End)
         rec = {"id": exp["id"], "status": exp["status"], "adapter": exp["adapter"], "task": exp["task"],
                "model": exp["model_variant"], "start weights": exp.get("pretrained"),
                "dataset version": exp["dataset_version_id"], "seed": exp.get("seed"),
@@ -343,6 +346,25 @@ class ExperimentsPage(QWidget):
                 "tags_json": [t.strip() for t in tags.text().split(",") if t.strip()],
                 "notes": notes.toPlainText()})
             self.refresh()
+
+    def _save_report(self):
+        """(Re)write this run's report folder beside the annotation project: config, curves, every evaluation."""
+        if not self._exp_id:
+            return
+        from src.studio.reports import write_all_reports
+        ws, exp_id = self.win.ws, self._exp_id
+        self.buttons["report"].setEnabled(False)
+
+        def done(folder):
+            self.buttons["report"].setEnabled(True)
+            if folder:
+                show_folder(self, "Report saved", f"The run's curves, metrics and settings are in:\n{folder}", folder)
+
+        def failed(message):
+            self.buttons["report"].setEnabled(True)
+            error(self, f"Could not write the report:\n{message}")
+
+        run_async(lambda: write_all_reports(ws, exp_id), done, failed)
 
     def _export_config(self):
         from src.studio.params import full_config_document, dump_config

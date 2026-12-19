@@ -24,7 +24,7 @@ class Preset:
 
 
 def _yolo(task: str, vram_mb: int, n_train: int, family: str = "yolo26") -> List[Preset]:
-    sfx = "-seg" if task == "segment" else ""
+    sfx = {"segment": "-seg", "pose": "-pose"}.get(task, "")
     big = vram_mb >= 16000
     mid = vram_mb >= 8000
     cpu = vram_mb == 0

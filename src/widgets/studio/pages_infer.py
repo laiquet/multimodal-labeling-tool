@@ -10,8 +10,8 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QMessageBox,
-    QPushButton, QSpinBox, QSplitter, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
+    QMessageBox, QPushButton, QSpinBox, QSplitter, QVBoxLayout, QWidget,
 )
 
 from .common import (ImageView, Table, class_color, confirm, draw_overlays, error, numpy_to_pixmap,
@@ -20,12 +20,36 @@ from .common import (ImageView, Table, class_color, confirm, draw_overlays, erro
 VIDEO_FILTER = "Videos (*.mp4 *.avi *.mov *.mkv *.webm *.m4v)"
 
 
-def _overlay_preds(rgb: np.ndarray, preds: List[Dict[str, Any]], prompts=()) -> Any:
+def project_skeletons(project) -> Dict[str, list]:
+    """class name (lower case) -> skeleton edges, from the annotation project's keypoint schemas."""
+    out = {}
+    for c in getattr(project, "classes", None) or []:
+        if getattr(c, "keypoints", None) and c.keypoints.skeleton:
+            out[c.name.lower()] = [tuple(e) for e in c.keypoints.skeleton]
+    return out
+
+
+def _skeletons_of(win) -> Dict[str, list]:
+    try:
+        host = getattr(win, "host", None)
+        return project_skeletons(host.get_project()) if host and host.get_project else {}
+    except Exception:
+        return {}
+
+
+def _overlay_preds(rgb: np.ndarray, preds: List[Dict[str, Any]], prompts=(),
+                   skeletons: Optional[Dict[str, list]] = None) -> Any:
     items = []
     for p in preds:
         color = class_color(int(p.get("class_id") or 0)).name()
         label = f"{p.get('class_name', '')} {p.get('confidence', 0):.2f}"
-        if p.get("shape") == "polygon" and p.get("points"):
+        if p.get("shape") == "keypoints" and p.get("keypoints"):
+            x, y, w, h = p["bbox"]
+            items.append({"kind": "box", "xyxy": (x, y, x + w, y + h), "color": color, "label": label,
+                          "dashed": True, "width": 1})
+            items.append({"kind": "keypoints", "points": p["keypoints"], "color": color,
+                          "edges": (skeletons or {}).get(str(p.get("class_name", "")).lower(), [])})
+        elif p.get("shape") == "polygon" and p.get("points"):
             items.append({"kind": "polygon", "points": p["points"], "color": color, "label": label})
         else:
             x, y, w, h = p["bbox"]
@@ -125,6 +149,28 @@ class InferencePage(QWidget):
         f.addRow("Max detections:", self.max_det)
         f.addRow("Image size:", self.imgsz)
         sl.addWidget(box)
+        self.pose_box = QGroupBox("Pose")
+        pf = QFormLayout(self.pose_box)
+        self.kp_conf = QDoubleSpinBox()
+        self.kp_conf.setRange(0.0, 1.0)
+        self.kp_conf.setSingleStep(0.05)
+        self.kp_conf.setSpecialValueText("model default")
+        self.kp_conf.setToolTip("Keypoints scored below this are treated as not visible.")
+        pf.addRow("Keypoint confidence:", self.kp_conf)
+        det_row = QHBoxLayout()
+        self.detector = QLineEdit()
+        self.detector.setPlaceholderText("(none: whole image, one animal)")
+        self.detector.setToolTip("Top-down models (MMPose) look at one object at a time: YOLO detection weights "
+                                 "give them the boxes. Without one the whole image is used (one animal per image).")
+        det_browse = QPushButton("...")
+        det_browse.setFixedWidth(28)
+        det_browse.clicked.connect(self._pick_detector)
+        det_row.addWidget(self.detector, 1)
+        det_row.addWidget(det_browse)
+        self.detector_label = QLabel("Detector:")
+        pf.addRow(self.detector_label, det_row)
+        self._detector_widgets = (self.detector_label, self.detector, det_browse)
+        sl.addWidget(self.pose_box)
         self.sam_box = QGroupBox("SAM 2 prompts")
         sf = QVBoxLayout(self.sam_box)
         sf.addWidget(QLabel("Left click: object point · right click: background point."))
@@ -232,13 +278,27 @@ class InferencePage(QWidget):
         self.sam_box.setVisible(sam)
         for w in (self.conf, self.iou, self.max_det, self.imgsz):
             w.setEnabled(not sam)
+        self.pose_box.setVisible(bool(m and m.get("task") == "pose"))
+        for w in self._detector_widgets:
+            w.setVisible(bool(m and m["adapter"] == "mmpose"))  # top-down: needs object boxes
         self._clear_prompts(redraw=False)
+
+    def _pick_detector(self):
+        f, _ = QFileDialog.getOpenFileName(self, "YOLO detection weights", "", "YOLO weights (*.pt);;All files (*)")
+        if f:
+            self.detector.setText(f)
 
     def _options(self) -> Dict[str, Any]:
         o = {"conf": self.conf.value(), "iou": self.iou.value(), "max_det": self.max_det.value(),
              "device": self.device.currentData()}
         if self.imgsz.value():
             o["imgsz"] = self.imgsz.value()
+        m = self._model("A")
+        if m and m.get("task") == "pose":
+            if self.kp_conf.value() > 0:
+                o["keypoint_conf"] = self.kp_conf.value()
+            if m["adapter"] == "mmpose" and self.detector.text().strip():
+                o["detector"] = self.detector.text().strip()
         return o
 
     # -- inputs -----------------------------------------------------------------------
@@ -330,7 +390,8 @@ class InferencePage(QWidget):
         r = self.batch_table.current_row()
         if r and self._load(r["path"]):
             self._preds["A"] = r["predictions"]
-            self.view_a.set_pixmap(_overlay_preds(self._rgb, r["predictions"]))
+            self.view_a.set_pixmap(_overlay_preds(self._rgb, r["predictions"],
+                                                  skeletons=_skeletons_of(self.win)))
 
     # -- running ----------------------------------------------------------------------
     def run(self):
@@ -374,7 +435,8 @@ class InferencePage(QWidget):
             if m["adapter"] == "sam2" and preds:
                 self._mask_logits = preds[0].pop("low_res_logits", None)
             self._preds[which] = preds
-            view.set_pixmap(_overlay_preds(self._rgb, preds, self._prompts if m["adapter"] == "sam2" else ()))
+            view.set_pixmap(_overlay_preds(self._rgb, preds, self._prompts if m["adapter"] == "sam2" else (),
+                                           skeletons=_skeletons_of(self.win)))
             txt = f"{which}: {len(preds)} prediction(s) in {ms:.0f} ms"
             if m["adapter"] == "sam2" and preds:
                 txt += f", predicted IoU {preds[0]['confidence']:.2f}"
@@ -639,7 +701,8 @@ class ActiveLearningPage(QWidget):
         if img is not None:
             rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
             self.view.set_pixmap(_overlay_preds(rgb, [p for p in self._preds.get(r["path"], [])
-                                                      if p["confidence"] >= 0.25]))
+                                                      if p["confidence"] >= 0.25],
+                                                skeletons=_skeletons_of(self.win)))
 
     def _send(self):
         rows = self.table.selected_rows() or self._ranked

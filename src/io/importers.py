@@ -8,6 +8,10 @@ Import labels made in other tools into the open project:
                   skeleton, attributes, image tags)
     COCO          instances and keypoints (polygons, RLE masks with holes,
                   keypoint schema from the categories, attributes, image tags)
+    DeepLabCut    a project (config.yaml) or CollectedData CSV/H5: keypoint
+                  instances with the bodyparts and skeleton as the schema;
+                  frames are matched by path and their images added to the
+                  project when missing (see io/deeplabcut.py)
 
 Files are matched to project images by file name (case-insensitive), then
 by stem. Classes are matched by name and created when missing. Imported
@@ -36,6 +40,7 @@ FORMATS = {
     "labelme": "LabelMe (folder of JSON files)",
     "cvat": "CVAT XML 1.1 (annotations.xml)",
     "coco": "COCO JSON (instances / keypoints)",
+    "dlc": "DeepLabCut (config.yaml or CollectedData CSV / H5)",
 }
 
 
@@ -47,12 +52,15 @@ class ImportResult:
     new_classes: List[str] = field(default_factory=list)
     unmatched: List[str] = field(default_factory=list)  # Image names in the file not in the project
     skipped: Dict[str, int] = field(default_factory=dict)  # Reason -> count
+    added_images: int = 0              # Images the import added to the project (DeepLabCut)
 
     def skip(self, reason: str, n: int = 1):
         self.skipped[reason] = self.skipped.get(reason, 0) + n
 
     def summary(self) -> str:
         parts = [f"Imported {self.annotations} label(s) into {self.images} image(s)"]
+        if self.added_images:
+            parts.append(f"{self.added_images} image(s) added to the project")
         if self.tags:
             parts.append(f"{self.tags} image tag(s)")
         if self.new_classes:
@@ -472,7 +480,82 @@ def import_coco(project: Project, path: str) -> ImportResult:
     return target.finish()
 
 
-IMPORTERS = {"voc": import_voc, "labelme": import_labelme, "cvat": import_cvat_xml, "coco": import_coco}
+def import_deeplabcut(project: Project, path: str, add_images: bool = True) -> ImportResult:
+    """
+    DeepLabCut labels as keypoint instances. The class is named after the
+    project's Task (or "animal"); its keypoint schema is the bodyparts and the
+    skeleton from config.yaml. Frames are matched to project images by full
+    path, then by "<folder>/<file>" (DeepLabCut frame names repeat across
+    videos), then by a unique file name; images that aren't in the project are
+    added when `add_images` is set.
+    """
+    from .deeplabcut import read_dlc, box_from_points
+    from .keypoint_io import ensure_image_size
+    from ..models import ImageEntry
+    data = read_dlc(path)
+    result = ImportResult()
+    target = _Target(project, result)
+    for w in data.warnings[:50]:
+        log.warning("DeepLabCut import: %s", w)
+    if not data.bodyparts:
+        raise ValueError("No bodyparts found in the DeepLabCut labels")
+
+    cls = target.cls(data.task or "animal")
+    if cls.keypoints is None or not cls.keypoints.names:
+        cls.keypoints = KeypointSchema(names=list(data.bodyparts), skeleton=list(data.skeleton))
+    elif [n.lower() for n in cls.keypoints.names] != [b.lower() for b in data.bodyparts]:
+        raise ValueError(f"The class '{cls.name}' already has keypoints {cls.keypoints.names}, which differ "
+                         f"from the DeepLabCut bodyparts {data.bodyparts}. Rename the class or its schema first.")
+    elif not cls.keypoints.skeleton and data.skeleton:
+        cls.keypoints.skeleton = list(data.skeleton)
+
+    def key(p: str) -> str:
+        try:
+            return str(Path(p).resolve()).lower()
+        except OSError:
+            return str(p).lower()
+
+    by_path = {key(img.path): img for img in project.images}
+    by_tail, by_name = {}, {}
+    for img in project.images:
+        parts = Path(img.path).parts
+        by_tail.setdefault("/".join(parts[-2:]).lower(), []).append(img)
+        by_name.setdefault(Path(img.path).name.lower(), []).append(img)
+
+    for frame in data.frames:
+        image = by_path.get(key(frame.image_path)) if frame.image_path else None
+        if image is None:
+            tail = "/".join(Path(frame.rel_path).parts[-2:]).lower()
+            hits = by_tail.get(tail) or []
+            if len(hits) != 1:
+                hits = [h for h in by_name.get(Path(frame.rel_path).name.lower(), [])] if not hits else hits
+            image = hits[0] if len(hits) == 1 else None
+        if image is None and add_images and frame.image_path:
+            image = ImageEntry(path=frame.image_path)
+            project.images.append(image)
+            by_path[key(frame.image_path)] = image
+            result.added_images += 1
+        if image is None:
+            result.unmatched.append(frame.rel_path)
+            continue
+        ensure_image_size(image)
+        for indiv, points in frame.instances.items():
+            box = box_from_points(points, image.width, image.height)
+            if box is None:
+                continue  # an individual with no labelled point in this frame
+            x, y, w, h = box
+            kps = [Keypoint(float(q[0]), float(q[1]), 2) if q is not None else Keypoint() for q in points]
+            ann = KeypointAnnotation(x=x, y=y, width=w, height=h, auto_box=True, keypoints=kps,
+                                     **_fields(cls))
+            if data.multianimal:
+                ann.attributes["individual"] = indiv
+            target.add(image, ann)
+        image.dirty = True
+    return target.finish()
+
+
+IMPORTERS = {"voc": import_voc, "labelme": import_labelme, "cvat": import_cvat_xml, "coco": import_coco,
+             "dlc": import_deeplabcut}
 
 
 def import_labels(project: Project, fmt: str, path: str) -> ImportResult:

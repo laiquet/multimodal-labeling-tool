@@ -130,6 +130,9 @@ class ModelRegistry:
         if adapter in ("yolo", "rtdetr"):
             from .adapters.yolo import ensure_weights
             path = ensure_weights(v.weights, self.ws.weights_dir)
+        elif adapter != "sam2":
+            raise ValueError(f"{ad.display_name} has no ready-to-use pretrained baseline: its models are trained "
+                             "on your dataset's own keypoints")
         else:
             from .adapters.sam2 import ensure_sam2_weights
             path = ensure_sam2_weights(v.weights, self.ws.weights_dir)
@@ -201,8 +204,9 @@ def preprocessing_info(adapter: str, task: str) -> Dict[str, Any]:
         return {
             "input": "RGB image, letterboxed (aspect-preserving resize + grey 114 padding) to imgsz x imgsz",
             "normalisation": "pixel / 255, NCHW float32",
-            "output": ("boxes (xyxy), class ids, confidences" + (", per-instance mask prototypes" if task == "segment"
-                                                                 else "")),
+            "output": ("boxes (xyxy), class ids, confidences" + {"segment": ", per-instance mask prototypes",
+                                                                  "pose": ", keypoints (x, y, confidence) per instance"
+                                                                  }.get(task, "")),
             "postprocessing": "confidence threshold; NMS (YOLO26 / RT-DETR are end-to-end, NMS-free); "
                               "undo letterbox to original image coordinates",
         }
@@ -213,6 +217,21 @@ def preprocessing_info(adapter: str, task: str) -> Dict[str, Any]:
                        "mask logits; all in original image pixels",
             "output": "mask logits per prompt (threshold 0), predicted IoU, object score",
             "postprocessing": "upsample masks to the original size, threshold at 0, optional hole filling",
+        }
+    if adapter == "mmpose":
+        return {
+            "input": "top-down: each object's box (x padding) cropped and warped to the input size (192x256 or "
+                     "256x256), ImageNet mean/std normalisation; the whole image when no detector gives boxes",
+            "output": "SimCC x/y distributions per keypoint, decoded to (x, y, score)",
+            "postprocessing": "keypoints mapped back to image pixels; keypoints below the keypoint confidence "
+                              "are marked not visible",
+        }
+    if adapter == "deeplabcut":
+        return {
+            "input": "whole RGB image (DeepLabCut bottom-up, one animal per image), ImageNet normalisation",
+            "output": "per-keypoint heatmaps + location refinement, decoded to (x, y, likelihood)",
+            "postprocessing": "keypoints below the keypoint confidence (pcutoff) are marked not visible; the box "
+                              "is drawn around the visible keypoints",
         }
     if adapter == "maskrcnn":
         return {

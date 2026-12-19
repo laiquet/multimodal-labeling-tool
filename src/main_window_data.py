@@ -113,13 +113,22 @@ class DataToolsMixin:
 
     # -- imports -------------------------------------------------------------------
     def _import_other_format(self, fmt: str):
-        if not self._project or not self._project.images:
+        # DeepLabCut labels bring their own images: they can start a project
+        if fmt != "dlc" and (not self._project or not self._project.images):
             QMessageBox.warning(self, "Import", "Open images first: labels are matched to them by file name.")
             return
         from .io.importers import FORMATS
-        start = self._settings.value("lastImportDir", str(Path(self._project.images[0].path).parent), type=str)
+        default = str(Path(self._project.images[0].path).parent) if self._project and self._project.images else ""
+        start = self._settings.value("lastImportDir", default, type=str)
         if fmt in ("voc", "labelme"):
             path = QFileDialog.getExistingDirectory(self, f"Import {FORMATS[fmt]}", start)
+        elif fmt == "dlc":
+            path, _ = QFileDialog.getOpenFileName(
+                self, f"Import {FORMATS[fmt]}", start,
+                "DeepLabCut (config.yaml CollectedData*.csv CollectedData*.h5);;All Files (*)")
+            if path and not self._project:
+                from .models import Project
+                self._set_project(Project(name=Path(path).parent.name, root_path=str(Path(path).parent)))
         else:
             pattern = "XML Files (*.xml)" if fmt == "cvat" else "JSON Files (*.json)"
             path, _ = QFileDialog.getOpenFileName(self, f"Import {FORMATS[fmt]}", start, pattern)

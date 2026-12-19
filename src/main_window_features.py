@@ -803,6 +803,8 @@ class FeaturesMixin:
     def _rebuild_recent_menu(self):
         self._recent_menu.clear()
         recent = self._recent_projects()
+        self._add_startup_menu()
+        self._recent_menu.addSeparator()
         if not recent:
             self._recent_menu.addAction("(none)").setEnabled(False)
             return
@@ -815,6 +817,21 @@ class FeaturesMixin:
         self._recent_menu.addSeparator()
         self._recent_menu.addAction("Clear List").triggered.connect(
             lambda: self._settings.setValue("recentProjects", []))
+
+    def _add_startup_menu(self):
+        """Recent Projects > When the App Starts: ask / reopen / start empty."""
+        from PySide6.QtGui import QActionGroup
+        key = self.STARTUP_REOPEN_KEY
+        current = self._settings.value(key, "ask", type=str)
+        menu = self._recent_menu.addMenu("When the App Starts")
+        group = QActionGroup(menu)
+        for mode, text in (("ask", "Ask Whether to Reopen the Last Project"),
+                           ("always", "Reopen the Last Project"), ("never", "Start Empty")):
+            action = menu.addAction(text)
+            action.setCheckable(True)
+            action.setChecked(current == mode)
+            group.addAction(action)
+            action.triggered.connect(lambda _=False, m=mode: self._settings.setValue(key, m))
 
     def _open_recent(self, path: str):
         if self._project and not self._confirm_discard():

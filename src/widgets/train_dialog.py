@@ -273,9 +273,9 @@ class TrainDialog(QDialog):
             self._out_edit.setText(folder)
 
     def _append(self, text: str):
-        self._log.moveCursor(QTextCursor.End)
+        self._log.moveCursor(QTextCursor.MoveOperation.End)
         self._log.insertPlainText(text)
-        self._log.moveCursor(QTextCursor.End)
+        self._log.moveCursor(QTextCursor.MoveOperation.End)
 
     def _start(self):
         task = self._task_combo.currentData()

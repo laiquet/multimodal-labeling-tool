@@ -21,7 +21,9 @@ def _vram_estimate_mb(adapter_id: str, task: str, variant, params: Dict[str, Any
         if batch is None or batch < 1:
             return None  # auto-batch sizes itself to the GPU
         imgsz = params.get("imgsz", 640)
-        pm = getattr(variant, "params_m", 3.0) or 3.0
+        # Unpublished counts (e.g. YOLO26 pose): a typical model of that size
+        pm = getattr(variant, "params_m", 0.0) or {"n": 3.0, "s": 10.0, "m": 21.0, "l": 26.0, "x": 59.0}.get(
+            getattr(variant, "size", ""), 3.0)
         per_img = (imgsz / 640) ** 2 * (60 + 22 * pm) * (1.4 if task == "segment" else 1.0)
         if params.get("amp") == "fp32":
             per_img *= 1.8
@@ -111,6 +113,9 @@ def run_preflight(ws, adapter_id: str, task: str, variant_id: str, pretrained: s
         if pretrained and pretrained != "official":
             if not Path(pretrained).exists():
                 checks.append(("error", "weights", f"Starting checkpoint not found: {pretrained}"))
+        elif getattr(adapter, "runner", ""):
+            checks.append(("info", "weights", f"{adapter.display_name} downloads its official starting weights on "
+                                              "first use (needs internet once)"))
         else:
             local = ws.weights_dir / Path(variant.weights).name
             if not local.exists():

@@ -37,7 +37,8 @@ A professional desktop image annotation tool built with PySide6, featuring manua
 - **Schema changes keep your work** — renaming, reordering, adding or removing keypoints updates the existing instances (undoable); changing an instance's class keeps the keypoints with the same names
 - **Convert** a box, polygon or oriented box into a keypoint instance (**Edit → Convert Selected Shape → To Keypoint Instance**), e.g. to add keypoints to YOLO detections
 - **Exports**: YOLO Pose (`x y` or `x y visibility`, `kpt_shape`, `flip_idx`, `kpt_names`, train/val/test split), COCO keypoints, CVAT XML 1.1 (skeletons), Datumaro, and plain JSON / CSV (pixel coordinates, names, visibility, image size, instance and object IDs). A check runs before each export: errors (e.g. classes with different keypoint counts for YOLO) block it, warnings (points outside the image or box, instances without points, missing points in the `x y` format) are listed and double-click to the image
-- **YOLO pose models** — **Data → Train → Train YOLO → Pose / keypoints** trains one; its predictions (YOLO panel or Batch Auto-Label) come back as keypoint proposals; **File → Import → YOLO Pose Labels** reads existing pose labels
+- **YOLO pose models** — **Data → Train → Train YOLO → Pose / keypoints** trains one; its predictions (YOLO panel or Batch Auto-Label) come back as keypoint proposals; **File → Import → YOLO Pose Labels** reads existing pose labels (point names, left/right pairs and an optional `skeleton` from data.yaml)
+- **DeepLabCut labels** — **File → Import → DeepLabCut** reads a DeepLabCut project (pick its `config.yaml`, or one `CollectedData_*.csv` / `.h5`): every labelled animal becomes a keypoint instance with the bodyparts and skeleton as its schema and a box fitted around its points. Frames are matched by folder and file name (frame names repeat across videos), and their images are added to the project, so it also works with no project open
 - Keypoints are drawn in **Plot Labeled Images** and checked by **Review → Check Labels** (no schema, wrong count, no / missing points, points outside the box), and they rotate with the image
 
 ### Attributes, Tags and Teamwork
@@ -168,6 +169,7 @@ A professional desktop image annotation tool built with PySide6, featuring manua
 | Pascal VOC XML | ✓ | |
 | LabelMe JSON (polygons, rectangles, circles, lines, points, masks, flags → tags) | ✓ | |
 | Keypoints JSON / CSV | | ✓ |
+| DeepLabCut (config.yaml / CollectedData CSV or H5; single- and multi-animal) | ✓ | |
 | YOLO tiles (small objects) | | ✓ |
 | Video frames (MP4, AVI, MOV...) | ✓ (as images) | |
 
@@ -534,7 +536,13 @@ Run `python main.py plot --help` for all options.
 
 - **Datasets:** immutable versions, validation, splits and analytics.
 - **Training:**
-  - Models: YOLO26 detection/segmentation, SAM 2.1 fine-tuning, RT-DETR and Mask R-CNN (torchvision, BSD-3 licence: an option when AGPL is a problem).
+  - Models: YOLO26 detection/segmentation/**pose**, SAM 2.1 fine-tuning, RT-DETR and Mask R-CNN (torchvision, BSD-3 licence: an option when AGPL is a problem).
+  - **Pose estimation:** three frameworks on the same keypoint labels, either annotated in the app or uploaded as a YOLO pose, COCO keypoints or **DeepLabCut** dataset:
+    - **Ultralytics YOLO** pose (YOLO26 / YOLO11 / YOLOv8), in the app's own environment.
+    - **DeepLabCut 3** (PyTorch engine; ResNet-50 / 101, HRNet-W18 / W32 / W48), one animal per image.
+    - **MMPose RTMPose** (Tiny / Small / Medium / Large from the COCO weights, or Medium from the AP-10K animal weights). It is top-down: give it a YOLO detector in the playground, or with one animal per image it looks at the whole image and then crops around the keypoints it found.
+    - Evaluation reports keypoint AP (OKS, the COCO keypoint metric), and mean pixel error and PCK@0.1 per landmark, for every framework, so their models compare directly. The playground draws predicted keypoints with the class's skeleton (keypoint confidence and the MMPose detector are set there), and predictions come back as keypoint proposals to review.
+  - **Separate environments:** DeepLabCut and MMPose pin their own PyTorch / NumPy versions, so each runs in its own conda environment and the app's environment is never changed. **Studio → Settings → Pose frameworks → Set up environment...** creates it as a background job (`annotator-dlc` / `annotator-mmpose`; a large download; CUDA PyTorch on NVIDIA GPUs, including the RTX 50 series). Or point the Studio at the `python.exe` of an environment you already have. **Check** verifies it. Training, evaluation and prediction run there as subprocesses, with live epochs, metrics, stop and resume like any Studio job. The trained model is a bundle (the framework's config + weights) in the registry. DeepLabCut is LGPL-3.0; MMPose and the RTMPose weights are Apache-2.0.
   - Tools: an augmentation editor using Albumentations.
   - Jobs: background jobs that can be stopped and resumed.
 - **Experiments:** monitoring and comparison, plus Optuna hyperparameter search. Optionally mirrored to **TensorBoard** (`tensorboard --logdir <workspace>/tensorboard`) and **MLflow** (enter a tracking URI on the Training page; needs `pip install mlflow`).

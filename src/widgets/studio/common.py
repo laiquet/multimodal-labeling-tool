@@ -38,9 +38,16 @@ class _Task(QRunnable):
         try:
             result = self.fn(*self.args, **self.kwargs)
         except Exception as e:  # reported in the UI
-            self.signals.failed.emit(f"{type(e).__name__}: {e}\n\n{traceback.format_exc(limit=4)}")
+            self._emit(self.signals.failed, f"{type(e).__name__}: {e}\n\n{traceback.format_exc(limit=4)}")
             return
-        self.signals.done.emit(result)
+        self._emit(self.signals.done, result)
+
+    @staticmethod
+    def _emit(signal, value):
+        try:
+            signal.emit(value)
+        except RuntimeError:  # the window that asked was closed meanwhile
+            pass
 
 
 _KEEP: List[_Task] = []
@@ -77,6 +84,21 @@ def error(parent, message: str, details: str = ""):
     if details:
         box.setDetailedText(details)
     box.exec()
+
+
+def show_folder(parent, title: str, message: str, folder) -> None:
+    """An information message with an Open Folder button."""
+    from PySide6.QtCore import QUrl
+    from PySide6.QtGui import QDesktopServices
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Information)
+    box.setWindowTitle(title)
+    box.setText(message)
+    open_btn = box.addButton("Open Folder", QMessageBox.ActionRole)
+    box.addButton(QMessageBox.Close)
+    box.exec()
+    if box.clickedButton() is open_btn:
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
 
 def confirm(parent, message: str, title: str = "Confirm") -> bool:
@@ -202,6 +224,13 @@ def fill_kv(t: QTableWidget, data: Dict[str, Any]):
 
 # ----------------------------------------------------------------- charts
 
+def _plain(v):
+    """A numpy scalar / masked value as a plain CSV value."""
+    if np.ma.is_masked(v):
+        return ""
+    return v.item() if hasattr(v, "item") else v
+
+
 class Chart(QWidget):
     """Matplotlib canvas themed after the Qt palette."""
 
@@ -215,6 +244,86 @@ class Chart(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(self.canvas)
+        self.canvas.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.canvas.customContextMenuRequested.connect(self._context_menu)
+        self.canvas.setToolTip("Right-click to save this chart as an image or its data as CSV")
+
+    # -- saving ---------------------------------------------------------------
+    def _context_menu(self, pos):
+        from PySide6.QtWidgets import QMenu
+        menu = QMenu(self)
+        menu.addAction("Save image...", self.save_image_dialog)
+        data = menu.addAction("Save data as CSV...", self.save_csv_dialog)
+        data.setEnabled(bool(self.data_rows()[1]))
+        menu.exec(self.canvas.mapToGlobal(pos))
+
+    def _title(self) -> str:
+        titles = [ax.get_title() for ax in self.figure.axes if ax.get_title()]
+        return "_".join(titles)[:60] or "chart"
+
+    def save_image_dialog(self):
+        import re
+        from PySide6.QtWidgets import QFileDialog
+        name = re.sub(r"[^\w\-]+", "_", self._title()).strip("_") or "chart"
+        path, _ = QFileDialog.getSaveFileName(self, "Save chart image", f"{name}.png",
+                                              "PNG image (*.png);;SVG vector image (*.svg);;PDF (*.pdf)")
+        if path:
+            try:
+                self.save_image(path)
+            except Exception as e:
+                QMessageBox.warning(self, "Save chart", f"Could not save the image:\n{e}")
+
+    def save_image(self, path: str, dpi: int = 150):
+        """The chart as shown (theme colours included), at print resolution."""
+        self.figure.savefig(path, dpi=dpi, facecolor=self.figure.get_facecolor())
+
+    def data_rows(self):
+        """(header, rows) of everything drawn: one row per point of every line (panel, series, x, y), or one per
+        cell of a matrix image (panel, row, column, value)."""
+        rows = []
+        matrix = False
+        for ax in self.figure.axes:
+            panel = ax.get_title()
+            for line in ax.get_lines():
+                label = line.get_label()
+                if label.startswith("_"):  # matplotlib's unnamed helper lines (e.g. a threshold marker)
+                    label = "marker"
+                for x, y in zip(line.get_xdata(), line.get_ydata()):
+                    rows.append([panel, label, _plain(x), _plain(y)])
+            for patch_set in ax.containers:  # bar charts
+                for i, bar in enumerate(patch_set):
+                    rows.append([panel, patch_set.get_label() if not str(patch_set.get_label()).startswith("_")
+                                 else "bars", i, _plain(bar.get_height())])
+            for img in ax.get_images():
+                matrix = True
+                arr = np.asarray(img.get_array())
+                xt = [t.get_text() for t in ax.get_xticklabels()]
+                yt = [t.get_text() for t in ax.get_yticklabels()]
+                for i in range(arr.shape[0]):
+                    for j in range(arr.shape[1]):
+                        rows.append([panel, yt[i] if i < len(yt) else i, xt[j] if j < len(xt) else j,
+                                     _plain(arr[i, j])])
+        header = ["panel", "row", "column", "value"] if matrix else ["panel", "series", "x", "y"]
+        return header, rows
+
+    def save_csv_dialog(self):
+        import re
+        from PySide6.QtWidgets import QFileDialog
+        name = re.sub(r"[^\w\-]+", "_", self._title()).strip("_") or "chart"
+        path, _ = QFileDialog.getSaveFileName(self, "Save chart data", f"{name}.csv", "CSV (*.csv)")
+        if path:
+            try:
+                self.save_csv(path)
+            except Exception as e:
+                QMessageBox.warning(self, "Save chart", f"Could not save the data:\n{e}")
+
+    def save_csv(self, path: str):
+        import csv
+        header, rows = self.data_rows()
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(header)
+            w.writerows(rows)
 
     def _theme(self, ax):
         pal = self.palette()
@@ -289,7 +398,10 @@ def class_color(i: int) -> QColor:
 
 
 def draw_overlays(pixmap: QPixmap, items: List[Dict[str, Any]]) -> QPixmap:
-    """items: {kind: box|polygon|mask|point, color, label, xyxy/points/mask/xy, dashed, fill}."""
+    """items: {kind: box|polygon|mask|point|keypoints, color, label, xyxy/points/mask/xy, dashed, fill}.
+
+    keypoints: "points" [(x, y, visibility)] (visibility 0 = not found, not drawn) and optional "edges"
+    [(a, b)] skeleton lines between point indices."""
     out = QPixmap(pixmap)
     p = QPainter(out)
     p.setRenderHint(QPainter.Antialiasing)
@@ -321,6 +433,18 @@ def draw_overlays(pixmap: QPixmap, items: List[Dict[str, Any]]) -> QPixmap:
             p.drawImage(0, 0, img.copy())
             ys, xs = np.nonzero(m)
             anchor = QPointF(float(xs.min()), float(ys.min())) if len(xs) else QPointF(0, 10)
+        elif kind == "keypoints":
+            pts = it.get("points") or []
+            found = {i: (float(q[0]), float(q[1])) for i, q in enumerate(pts) if len(q) < 3 or q[2] > 0}
+            for e in it.get("edges") or []:
+                if len(e) == 2 and e[0] in found and e[1] in found:
+                    p.drawLine(QPointF(*found[e[0]]), QPointF(*found[e[1]]))
+            p.setBrush(QBrush(color))
+            for x, y in found.values():
+                p.drawEllipse(QPointF(x, y), 3.5, 3.5)
+            if not found:
+                continue
+            anchor = QPointF(min(x for x, _ in found.values()), max(10.0, min(y for _, y in found.values()) - 4))
         elif kind == "point":
             x, y = it["xy"]
             p.setBrush(QBrush(color))

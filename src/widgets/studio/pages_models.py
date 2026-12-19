@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
 )
 
 from .common import (Chart, ImageView, JobProgressDialog, Table, class_color, confirm, draw_overlays, error,
-                     fill_kv, fmt_num, fmt_time, kv_table, numpy_to_pixmap, run_async)
+                     fill_kv, fmt_num, fmt_time, kv_table, numpy_to_pixmap, run_async, show_folder)
 
 SUMMARY = ("mAP50_95", "mAP50", "mask_mAP50_95", "f1", "iou_1pt", "iou_box", "noc90")
 
@@ -278,7 +278,13 @@ class ModelsPage(QWidget):
         if not m:
             return
         from src.studio.adapters import get_adapter
-        d = ExportDialog(self, get_adapter(m["adapter"]), m["task"])
+        ad = get_adapter(m["adapter"])
+        if not ad.export_formats(m["task"]):
+            QMessageBox.information(self, "Export", f"{ad.display_name} models have no export formats here. The "
+                                    f"model file is a bundle (its framework's config + weights):\n"
+                                    f"{m['checkpoint_path']}")
+            return
+        d = ExportDialog(self, ad, m["task"])
         if d.exec() != QDialog.Accepted:
             return
         from src.studio.hardware import best_device
@@ -384,8 +390,11 @@ class ModelsPage(QWidget):
 
     def _baseline(self):
         from src.studio.adapters import list_adapters
+        from src.studio.adapters.external import ExternalPoseAdapter
         options = []
         for a in list_adapters():
+            if isinstance(a, ExternalPoseAdapter):
+                continue  # trained on the dataset's own keypoints: no ready-made baseline
             for t in a.capabilities().tasks:
                 for v in a.variants(t):
                     options.append((f"{a.display_name} — {t} — {v.label}", a.id, t, v.id))
@@ -437,7 +446,20 @@ class EvaluationPage(QWidget):
                             ("Summary", lambda r: _metrics_text(r["metrics"])),
                             ("Dataset version", "dataset_version_id"), ("Date", lambda r: fmt_time(r["created_at"]))])
         self.table.itemSelectionChanged.connect(self._show)
-        split.addWidget(self.table)
+        top = QWidget()
+        tl = QVBoxLayout(top)
+        tl.setContentsMargins(0, 0, 0, 0)
+        bar = QHBoxLayout()
+        bar.addStretch(1)
+        self.report_btn = QPushButton("Save report")
+        self.report_btn.setToolTip("Write this evaluation's curves (PNG), tables (CSV) and metrics into the run's "
+                                   "report folder beside the annotation project. New evaluations are saved there "
+                                   "automatically.")
+        self.report_btn.clicked.connect(self._save_report)
+        bar.addWidget(self.report_btn)
+        tl.addLayout(bar)
+        tl.addWidget(self.table)
+        split.addWidget(top)
         self.tabs = QTabWidget()
         self.summary = kv_table({})
         self.tabs.addTab(self.summary, "Metrics")
@@ -545,17 +567,23 @@ class EvaluationPage(QWidget):
             self.curves.lines({"mean IoU": (list(range(1, len(ys) + 1)), ys)}, "IoU vs number of clicks",
                               xlabel="clicks")
             return
-        ax1, ax2 = self.curves.axes(2)
+        # Pose models also get a keypoint (OKS) precision-recall panel
+        pr_panels = [("pr_curves", "Precision-recall (IoU 0.5)")]
+        if m.get("kp_pr_curves"):
+            pr_panels.append(("kp_pr_curves", "Keypoint precision-recall (OKS 0.5)"))
+        axs = self.curves.axes(len(pr_panels) + 1)
         names = m.get("class_names") or []
-        for c, curve in (m.get("pr_curves") or {}).items():
-            ci = int(c)
-            ax1.plot(curve["recall"], curve["precision"], label=names[ci] if ci < len(names) else c,
-                     color=class_color(ci).name())
-        ax1.set_title("Precision-recall (IoU 0.5)", fontsize=9)
-        ax1.set_xlabel("recall", fontsize=8)
-        ax1.set_ylabel("precision", fontsize=8)
-        if m.get("pr_curves"):
-            ax1.legend(fontsize=7)
+        for ax1, (key, title) in zip(axs, pr_panels):
+            for c, curve in (m.get(key) or {}).items():
+                ci = int(c)
+                ax1.plot(curve["recall"], curve["precision"], label=names[ci] if ci < len(names) else c,
+                         color=class_color(ci).name())
+            ax1.set_title(title, fontsize=9)
+            ax1.set_xlabel("recall", fontsize=8)
+            ax1.set_ylabel("precision", fontsize=8)
+            if m.get(key):
+                ax1.legend(fontsize=7)
+        ax2 = axs[-1]
         f1 = m.get("f1_curve") or {}
         if f1.get("conf"):
             ax2.plot(f1["conf"], f1["f1"], color="#2a82da")
@@ -564,6 +592,29 @@ class EvaluationPage(QWidget):
         ax2.set_title("F1 vs confidence threshold", fontsize=9)
         ax2.set_xlabel("confidence", fontsize=8)
         self.curves.canvas.draw_idle()
+
+    def _save_report(self):
+        ev = self.table.current_row()
+        if not ev:
+            error(self, "Select an evaluation first.")
+            return
+        from src.studio.reports import write_evaluation_report
+        ws, ev_id = self.win.ws, ev["id"]
+        self.report_btn.setEnabled(False)
+
+        def done(folder):
+            self.report_btn.setEnabled(True)
+            if folder:
+                show_folder(self, "Report saved", f"The evaluation's curves, tables and metrics are in:\n{folder}",
+                            folder)
+            else:
+                error(self, "This evaluation's model no longer exists, so there is no run to save it with.")
+
+        def failed(message):
+            self.report_btn.setEnabled(True)
+            error(self, f"Could not write the report:\n{message}")
+
+        run_async(lambda: write_evaluation_report(ws, ev_id), done, failed)
 
     def _plot_confusion(self, m):
         cm = (m.get("operating_point") or {}).get("confusion_matrix")

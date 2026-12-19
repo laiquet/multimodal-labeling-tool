@@ -3,7 +3,7 @@ Job worker process.
 
     python -m src.studio.jobs.worker --workspace <dir> --job <job id>
 
-Runs one job (train / evaluate / export / hpo / predict), keeps a heartbeat
+Runs one job (train / evaluate / export / hpo / predict / env_setup), keeps a heartbeat
 and resource samples in the database, and records the final status. Output
 (including the frameworks' own logs) goes to the job's log file.
 """
@@ -17,7 +17,7 @@ import threading
 import time
 import traceback
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 log = logging.getLogger("studio.worker")
 
@@ -106,6 +106,10 @@ def run_job(ws, job_id: str) -> int:
             from ..inference import run_predict_job
             result = run_predict_job(ctx)
             status = "completed"
+        elif kind == "env_setup":
+            from ..envs import run_env_setup_job
+            result = run_env_setup_job(ctx)
+            status = "completed"
         else:
             raise ValueError(f"Unknown job kind {kind}")
     except StopRequested:
@@ -129,8 +133,26 @@ def run_job(ws, job_id: str) -> int:
     db.update("jobs", job_id, values)
     if exp and job["kind"] == "train":
         db.update("experiments", exp["id"], {"status": status, "finished_at": time.time()})
+    _write_report(ws, job, exp, status, result)
     print(f"JOB {job_id} {status.upper()} {message} {error}", flush=True)
     return 0 if status in ("completed", "stopped") else 1
+
+
+def _write_report(ws, job, exp, status: str, result: Optional[Dict[str, Any]]):
+    """Curves, metrics and config beside the annotation project (see studio/reports.py), for every finished
+    training run (whatever its outcome) and every completed evaluation. Never fails the job."""
+    try:
+        from ..reports import write_evaluation_report, write_training_report
+        folder = None
+        if job["kind"] == "train" and exp:
+            folder = write_training_report(ws, exp["id"])
+        elif job["kind"] == "evaluate" and status == "completed" and (result or {}).get("evaluation_id"):
+            folder = write_evaluation_report(ws, result["evaluation_id"])
+        if folder is not None:
+            print(f"Report written to {folder}", flush=True)
+            ws.db.update("jobs", job["id"], {"result_json": {**(result or {}), "report_dir": str(folder)}})
+    except Exception:
+        print("Could not write the report:\n" + traceback.format_exc(), flush=True)
 
 
 def _run_train(ctx) -> Dict[str, Any]:

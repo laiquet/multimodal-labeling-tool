@@ -5,13 +5,14 @@ from pathlib import Path
 from typing import Any, Dict
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
     QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QProgressDialog, QPushButton,
     QSpinBox, QSplitter, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from .common import (Chart, Table, confirm, error, fill_kv, fmt_num, fmt_time, kv_table,
+from .common import (Chart, JobProgressDialog, Table, confirm, error, fill_kv, fmt_num, fmt_time, kv_table,
                      run_async)
 
 
@@ -117,7 +118,7 @@ def show_text(parent, title: str, text: str):
     t.setReadOnly(True)
     t.setLineWrapMode(QPlainTextEdit.NoWrap)
     lay.addWidget(t)
-    t.moveCursor(t.textCursor().End)
+    t.moveCursor(QTextCursor.MoveOperation.End)
     d.exec()
 
 
@@ -437,7 +438,8 @@ class DatasetsPage(QWidget):
             path, _ = QFileDialog.getOpenFileName(self, "Dataset archive", "", "Archives (*.zip *.tar *.tar.gz *.tgz)")
         if not path:
             return
-        formats = {"Auto-detect": "auto", "YOLO (txt labels)": "yolo", "COCO (json)": "coco",
+        formats = {"Auto-detect": "auto", "YOLO (txt labels, incl. pose)": "yolo", "COCO (json, incl. keypoints)": "coco",
+                   "DeepLabCut project (config.yaml + labeled-data)": "dlc",
                    "Pascal VOC (xml)": "voc", "Binary masks (images/ + masks/)": "masks_binary",
                    "Indexed instance masks (VOC SegmentationObject)": "masks_indexed",
                    "SAM 2 / SA-1B (json per image)": "sam2", "Images only (no labels)": "images"}
@@ -627,6 +629,8 @@ LICENSES = [
     ("Optuna", "MIT", ""),
     ("ONNX / ONNX Runtime", "Apache-2.0 / MIT", ""),
     ("PyTorch", "BSD-3-Clause", ""),
+    ("DeepLabCut 3 (own environment)", "LGPL-3.0", "Runs as a separate process in its own environment."),
+    ("MMPose / MMCV / MMEngine, RTMPose weights (own environment)", "Apache-2.0", ""),
 ]
 
 
@@ -665,6 +669,7 @@ class SettingsPage(QWidget):
         change.clicked.connect(self._change_ws)
         wl.addRow(change)
         lay.addWidget(ws_box)
+        lay.addWidget(self._frameworks_box())
         self.env = kv_table({})
         lay.addWidget(QLabel("<b>Environment</b>"))
         lay.addWidget(self.env, 1)
@@ -680,6 +685,10 @@ class SettingsPage(QWidget):
         self.gpu_share.setChecked(bool(s["allow_gpu_sharing"]))
         self.python.setText(s.get("python") or "")
         self.hb.setValue(int(s["heartbeat_timeout_s"]))
+        for fw, w in self.fw_widgets.items():
+            w["path"].setText(s.get(f"env_{fw}") or "")
+            if not w["checked"]:
+                self._check_env(fw)
         from src.studio.hardware import environment_info, detect_devices
         env = environment_info()
         env["devices"] = [d.label for d in detect_devices()]
@@ -690,11 +699,97 @@ class SettingsPage(QWidget):
         if py and not Path(py).is_file():
             error(self, "The worker Python path does not exist.")
             return
+        envs = {}
+        for fw, w in self.fw_widgets.items():
+            path = w["path"].text().strip()
+            if path and not Path(path).is_file():
+                error(self, f"The {fw} Python path does not exist.")
+                return
+            envs[f"env_{fw}"] = path
         self.win.jobs.save_settings({"max_concurrent_jobs": self.max_jobs.value(),
                                      "max_cpu_jobs": self.max_cpu.value(),
                                      "allow_gpu_sharing": self.gpu_share.isChecked(), "python": py,
-                                     "heartbeat_timeout_s": self.hb.value()})
+                                     "heartbeat_timeout_s": self.hb.value(), **envs})
+        for fw in self.fw_widgets:
+            self._check_env(fw)
         QMessageBox.information(self, "Settings", "Saved.")
+
+    # -- pose framework environments -------------------------------------
+    def _frameworks_box(self) -> QGroupBox:
+        from src.studio.envs import SPECS, default_python
+        box = QGroupBox("Pose frameworks (separate environments)")
+        form = QFormLayout(box)
+        note = QLabel("DeepLabCut and MMPose train in their own Python environments, so this app's environment "
+                      "is never changed. 'Set up' creates the default conda environment (large download); or "
+                      "point at the python.exe of an environment you already have.")
+        note.setWordWrap(True)
+        form.addRow(note)
+        self.fw_widgets: Dict[str, Dict[str, Any]] = {}
+        for fw, spec in SPECS.items():
+            row = QVBoxLayout()
+            line = QHBoxLayout()
+            path = QLineEdit()
+            path.setPlaceholderText(f"(default: conda env {spec.env_name}"
+                                    + (f" at {default_python(fw)})" if default_python(fw) else ")"))
+            browse = QPushButton("Browse...")
+            browse.clicked.connect(lambda _=False, f=fw: self._browse_env(f))
+            check = QPushButton("Check")
+            check.clicked.connect(lambda _=False, f=fw: self._check_env(f, saved=False))
+            setup = QPushButton("Set up environment...")
+            setup.clicked.connect(lambda _=False, f=fw: self._setup_env(f))
+            for wdg in (path, browse, check, setup):
+                line.addWidget(wdg, 1 if wdg is path else 0)
+            status = QLabel("Not checked")
+            status.setWordWrap(True)
+            status.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            row.addLayout(line)
+            row.addWidget(status)
+            form.addRow(f"{spec.label}:", row)
+            self.fw_widgets[fw] = {"path": path, "status": status, "checked": False}
+        return box
+
+    def _browse_env(self, fw: str):
+        f, _ = QFileDialog.getOpenFileName(self, "Python of the environment", "",
+                                           "Python (python.exe python python3);;All files (*)")
+        if f:
+            self.fw_widgets[fw]["path"].setText(f)
+            self._check_env(fw, saved=False)
+
+    def _check_env(self, fw: str, saved: bool = True):
+        from src.studio.envs import check_environment
+        w = self.fw_widgets[fw]
+        w["checked"] = True
+        settings = self.win.jobs.settings() if saved else {f"env_{fw}": w["path"].text().strip()}
+        w["status"].setText("Checking...")
+        w["status"].setStyleSheet("")
+
+        def done(st):
+            ok = "#2e9e44" if st.ok else "#c0392b"
+            text = f"Ready: {st.versions}" if st.ok else st.message
+            if st.ok and st.python:
+                text += f"\n{st.python}"
+            w["status"].setText(text)
+            w["status"].setStyleSheet(f"color: {ok}")
+
+        run_async(check_environment, done, lambda m: w["status"].setText(m.split("\n\n")[0]), fw, settings)
+
+    def _setup_env(self, fw: str):
+        from src.studio.envs import SPECS, setup_commands
+        spec = SPECS[fw]
+        try:
+            cmds = setup_commands(fw)
+        except RuntimeError as e:
+            error(self, str(e))
+            return
+        if not confirm(self, f"Create / complete the conda environment '{spec.env_name}' for {spec.label}?\n\n"
+                             f"This downloads {spec.size_note} and can take a long time. It runs as a background "
+                             "job; this app's own environment is not changed.\n\nCommands:\n"
+                             + "\n".join(" ".join(c[:3] + ["..."] if len(c) > 12 else c) for c in cmds)):
+            return
+        job = self.win.jobs.submit("env_setup", None, device="cpu", payload={"framework": fw})
+        self.win.jobs.tick()
+        JobProgressDialog(self, self.win.jobs, job["id"], f"Setting up {spec.label}",
+                          on_done=lambda _j: self._check_env(fw), results_label="Check environment").show()
 
     def _change_ws(self):
         d = QFileDialog.getExistingDirectory(self, "Workspace folder", str(self.win.ws.root))
